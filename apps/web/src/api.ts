@@ -220,7 +220,8 @@ export interface OverviewResponse {
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  if (init?.method && init.method.toUpperCase() !== 'GET') throw new Error('Read-only interface preview: actions and external integrations are disabled.');
+  const res = await fetch('/preview-data' + path + '.json', {
     ...init,
     headers: {
       'Content-Type': 'application/json',

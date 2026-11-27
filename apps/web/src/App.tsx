@@ -263,6 +263,7 @@ export function App() {
     <Theme theme={themes[defaultThemeSlug]} mode={mode}>
       <AppShell sideNav={sideNav} topNav={topNav} contentPadding={6} height="fill">
         <Stack direction="vertical" gap={5} maxWidth={1480}>
+          <Banner status="warning" title="Read-only preview" description="Original SIGNAL interface with demonstration data. Live integrations and write actions are disabled." />
           {error && <Banner status="error" title="API connection issue" description={error} />}
 
           {loading && !overview ? (
