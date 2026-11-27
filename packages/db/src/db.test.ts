@@ -8,7 +8,7 @@ import {
   hashPassword,
   projects,
   restoreTenantBackup,
-  seedPilotWorkspaces,
+  seedDemoWorkspace,
   tenants,
   verifyPassword,
 } from './index.js';
@@ -28,7 +28,7 @@ describe('@signal/db', () => {
 
   it('enforces tenant isolation and verifies checksummed backup/restore roundtrip on real PostgreSQL (PGlite)', async () => {
     const handle1 = await createDatabase({ pglitePath: 'memory://' });
-    const seeded = await seedPilotWorkspaces(handle1.db);
+    const seeded = await seedDemoWorkspace(handle1.db);
 
     // Create an isolated second tenant
     await handle1.db.insert(tenants).values({
@@ -46,7 +46,7 @@ describe('@signal/db', () => {
     });
 
     const t1Projects = await handle1.db.select().from(projects).where(eq(projects.tenantId, seeded.tenantId));
-    expect(t1Projects.map((p) => p.slug).sort()).toEqual(['bang-on-entertainment', 'ovelio', 'swdr']);
+    expect(t1Projects.map((p) => p.slug).sort()).toEqual(['brightside-demo', 'harbourline-demo', 'ledgerly-demo']);
     expect(t1Projects.some((p) => p.id === 'proj_other_1')).toBe(false);
 
     // Export tenant 1 backup and verify tamper rejection + full restore into fresh DB
@@ -55,10 +55,11 @@ describe('@signal/db', () => {
     expect(bundle.data.projects.every((p) => p.tenantId === seeded.tenantId)).toBe(true);
 
     const handle2 = await createDatabase({ pglitePath: 'memory://' });
-    await expect(restoreTenantBackup(handle2.db, { ...bundle, sha256: 'deadbeef' })).rejects.toThrow(
+    await expect(restoreTenantBackup(handle2.db, { ...bundle, sha256: "deadbeef" }, bundle.tenantId)).rejects.toThrow(
       /BACKUP_INTEGRITY_ERROR/,
     );
-    await restoreTenantBackup(handle2.db, bundle);
+    await expect(restoreTenantBackup(handle2.db, bundle, "tenant_isolated_2")).rejects.toThrow(/BACKUP_TENANT_MISMATCH/);
+    await restoreTenantBackup(handle2.db, bundle, bundle.tenantId);
 
     const restoredProjects = await handle2.db.select().from(projects).where(eq(projects.tenantId, seeded.tenantId));
     expect(restoredProjects).toHaveLength(3);

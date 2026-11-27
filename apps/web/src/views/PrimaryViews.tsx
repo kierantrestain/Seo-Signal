@@ -31,8 +31,8 @@ export function CommandCentreView({
       {data.project.dataOrigin === 'demo_seed' && (
         <Banner
           status="info"
-          title="Pilot seed dataset active"
-          description="Baseline records for this pilot workspace are tagged Pilot seed. New crawls, live probes, and OVELIO events you trigger are persisted as Live or Simulated with full provenance."
+          title="Demo workspace: fictional data"
+          description="Brands, competitors and metrics in this workspace are fictional (.example domains) for evaluation only. New crawls, live probes and OVELIO events you trigger are stored as Live or Simulated with full provenance."
         />
       )}
 

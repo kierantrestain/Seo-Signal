@@ -31,7 +31,8 @@ import {
   Sun,
   TrendingUp,
 } from 'lucide-react';
-import { signalApi, type OverviewResponse, type ProjectRecord } from './api.js';
+import { setActiveTenant, signalApi, type OverviewResponse, type ProjectRecord } from './api.js';
+import type { SessionContextValue } from './AuthGate.js';
 import {
   AiVisibilityView,
   CommandCentreView,
@@ -81,15 +82,26 @@ const MODULE_META: Record<ModuleId, { title: string; subtitle: string }> = {
 
 const ICON_PROPS = { size: 16, strokeWidth: 1.5 };
 
-export function App() {
+export function App({ session, activeMembership, signOut }: SessionContextValue) {
   const [mode, setMode] = useState<'light' | 'dark'>('light');
   const [activeModule, setActiveModule] = useState<ModuleId>('command');
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
-  const [activeProjectId, setActiveProjectId] = useState<string>('proj_swdr');
+  const [activeProjectId, setActiveProjectId] = useState<string>('');
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [globalQuery, setGlobalQuery] = useState('');
+  const [activeTenantId, setActiveTenantId] = useState<string>(activeMembership?.tenantId ?? '');
+  const currentMembership = session.memberships.find((m) => m.tenantId === activeTenantId) ?? activeMembership;
+
+  function handleSelectTenant(tenantId: string) {
+    setActiveTenant(tenantId);
+    setActiveTenantId(tenantId);
+    setOverview(null);
+    setProjects([]);
+    setActiveProjectId('');
+    void loadAll();
+  }
 
   async function loadAll(targetProjectId?: string) {
     setLoading(true);
@@ -102,6 +114,8 @@ export function App() {
         setActiveProjectId(chosen);
         const ov = await signalApi.getOverview(chosen);
         setOverview(ov);
+      } else {
+        setOverview(null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to reach SIGNAL API');
@@ -153,9 +167,19 @@ export function App() {
       }
       topContent={
         <Stack direction="vertical" gap={2} paddingInline={2}>
-          {projects.length > 0 && (
+          {session.memberships.length > 1 && (
             <Selector
               label="Workspace"
+              isLabelHidden
+              size="sm"
+              value={activeTenantId}
+              onChange={(v) => { if (typeof v === 'string') handleSelectTenant(v); }}
+              options={session.memberships.map((m) => ({ value: m.tenantId, label: m.tenantName }))}
+            />
+          )}
+          {projects.length > 0 && (
+            <Selector
+              label="Project"
               isLabelHidden
               size="sm"
               value={activeProjectId}
@@ -192,10 +216,17 @@ export function App() {
         </Stack>
       }
       footer={
-        <Stack direction="horizontal" justify="between" align="center" paddingInline={2} paddingBlock={1}>
-          <Text type="supporting" size="xsm" color="secondary">
-            Astryx Stone
-          </Text>
+        <Stack direction="vertical" gap={1} paddingInline={2} paddingBlock={1}>
+          <Stack direction="vertical" gap={0}>
+            <Text type="supporting" size="xsm" weight="semibold">
+              {session.user.name}
+            </Text>
+            <Text type="supporting" size="xsm" color="secondary">
+              {currentMembership ? `${currentMembership.tenantName} · ${currentMembership.role}` : 'No workspace'}
+            </Text>
+          </Stack>
+          <Stack direction="horizontal" justify="between" align="center">
+          <Button label="Sign out" variant="ghost" size="sm" onClick={() => void signOut()} />
           <Button
             label={mode === 'light' ? 'Dark' : 'Light'}
             variant="ghost"
@@ -203,6 +234,7 @@ export function App() {
             icon={mode === 'light' ? <Moon {...ICON_PROPS} /> : <Sun {...ICON_PROPS} />}
             onClick={() => setMode((m) => (m === 'light' ? 'dark' : 'light'))}
           />
+          </Stack>
         </Stack>
       }
     >
@@ -271,8 +303,21 @@ export function App() {
                 Loading SIGNAL workspace telemetry...
               </Text>
             </Card>
+          ) : !overview && activeModule === 'agency' ? (
+                <AgencyWorkspaceView
+                  projects={projects}
+                  activeProjectId={activeProjectId}
+                  onSelectProject={(id) => void handleSelectProject(id)}
+                  onProjectCreated={(id) => loadAll(id)}
+                />
           ) : !overview ? (
-            <EmptyState title="No workspace loaded" description="Ensure the SIGNAL API server is running on port 4000." />
+            error ? null : (
+              <EmptyState
+                title="No projects yet"
+                description="Add a client website to start auditing, researching keywords and tracking AI visibility."
+                actions={<Button label="Add a project" variant="primary" onClick={() => setActiveModule('agency')} />}
+              />
+            )
           ) : (
             <>
               {activeModule === 'command' && (

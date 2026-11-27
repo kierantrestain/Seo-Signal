@@ -25,7 +25,7 @@ export function OriginToken({ origin }: { origin: string }) {
   if (origin === 'simulated') {
     return <Token label="Simulated" size="sm" />;
   }
-  return <Token label="Pilot seed" size="sm" />;
+  return <Token label="Demo data" size="sm" />;
 }
 
 /**

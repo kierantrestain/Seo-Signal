@@ -351,8 +351,8 @@ export function AiWorkforceView({
                         <Button label="Reject" variant="secondary" size="sm" isDisabled={busyId === r.id} onClick={() => handleDecide(r.id, 'rejected')} />
                       </>
                     )}
-                    {r.status === 'executed' && (
-                      <Button label="Rollback" variant="destructive" size="sm" isDisabled={busyId === r.id} onClick={() => handleDecide(r.id, 'rolled_back')} />
+                    {(r.status === 'approved' || r.status === 'executed') && (
+                      <Button label="Revert to previous version" variant="destructive" size="sm" isDisabled={busyId === r.id} onClick={() => handleDecide(r.id, 'rolled_back')} />
                     )}
                   </Stack>
                 ),

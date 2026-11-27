@@ -10,6 +10,7 @@ import {
   contentDocuments,
   desc,
   encryptedSecrets,
+  decryptSecret,
   encryptSecret,
   eq,
   experiments,
@@ -33,6 +34,7 @@ import {
   type TenantContext,
 } from '@signal/contracts';
 import { DurableJobQueue } from '@signal/jobs';
+import { httpError, registerAuth, requirePermission } from './auth.js';
 import {
   analyzeServerLogs,
   auditHtmlDocument,
@@ -57,7 +59,6 @@ import {
 import {
   auditAgentCommerceReadiness,
   computeLineDiff,
-  executeControlledPublish,
   generateEvidenceLedBrief,
   normalizeOvelioEvent,
   SIGNAL_WORKFORCE_AGENTS,
@@ -65,19 +66,30 @@ import {
 
 declare module 'fastify' {
   interface FastifyRequest {
-    tenantCtx: TenantContext;
+    rawBody?: string;
   }
 }
 
 export interface ApiServerOptions {
   db: SignalDb;
-  masterKey?: string;
+  /** AES-256-GCM key material for the credential vault. Required: there is no default. */
+  masterKey: string;
   enableLogger?: boolean;
+  /** Exact origins allowed to call the API with credentials. Same-origin (proxied) needs none. */
+  allowedOrigins?: string[];
+  secureCookies?: boolean;
+  bootstrapToken?: string;
+  onBootstrap?: (userId: string) => Promise<void>;
 }
+
+const WEBHOOK_TOLERANCE_MS = 5 * 60 * 1000;
 
 export async function buildApiServer(options: ApiServerOptions): Promise<FastifyInstance> {
   const { db } = options;
-  const masterKey = options.masterKey ?? process.env.SIGNAL_MASTER_KEY ?? 'signal-local-dev-master-key-2026';
+  const masterKey = options.masterKey;
+  if (!masterKey || masterKey.length < 32) {
+    throw new Error('SIGNAL_MASTER_KEY must be provided and at least 32 characters');
+  }
   const queue = new DurableJobQueue(db);
 
   const app = Fastify({
@@ -85,24 +97,30 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     bodyLimit: 2 * 1024 * 1024,
   });
 
-  await app.register(cors, { origin: true });
+  await app.register(cors, {
+    origin: (origin, cb) => cb(null, !origin || (options.allowedOrigins ?? []).includes(origin)),
+    credentials: true,
+  });
+
+  // Keep the exact request bytes so webhook signatures can be verified.
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
+    const text = typeof body === 'string' ? body : body.toString('utf8');
+    req.rawBody = text;
+    if (!text) return done(null, {});
+    try {
+      done(null, JSON.parse(text));
+    } catch {
+      done(httpError(400, 'Malformed JSON body'), undefined);
+    }
+  });
   await app.register(helmet, { contentSecurityPolicy: false });
   await app.register(rateLimit, { max: 300, timeWindow: '1 minute' });
 
-  // Tenant & RBAC extraction hook (strict tenant isolation via headers/token; defaults to pilot owner only in local dev)
-  app.addHook('preHandler', async (req: FastifyRequest) => {
-    const tenantId = String(req.headers['x-signal-tenant'] ?? 'tenant_signal_agency');
-    const userId = String(req.headers['x-signal-user'] ?? 'user_owner_1');
-    const roleHeader = String(req.headers['x-signal-role'] ?? 'owner');
-    const validRoles = ['owner', 'admin', 'editor', 'analyst', 'viewer'] as const;
-    const role = (validRoles.includes(roleHeader as (typeof validRoles)[number]) ? roleHeader : 'viewer') as TenantContext['role'];
-
-    req.tenantCtx = {
-      tenantId,
-      userId,
-      role,
-      licenseTier: 'perpetual_agency',
-    };
+  await registerAuth(app, {
+    db,
+    secureCookies: options.secureCookies ?? false,
+    bootstrapToken: options.bootstrapToken,
+    onBootstrap: options.onBootstrap,
   });
 
   async function recordAudit(
@@ -123,14 +141,6 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     });
   }
 
-  function requireWriteRole(ctx: TenantContext) {
-    if (ctx.role === 'viewer') {
-      const err = new Error('FORBIDDEN: Viewer role cannot mutate resources') as Error & { statusCode: number };
-      err.statusCode = 403;
-      throw err;
-    }
-  }
-
   // Health & Licensing status
   app.get('/api/health', async () => ({
     status: 'ok',
@@ -139,6 +149,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
   }));
 
   app.get('/api/tenant', async (req, reply) => {
+    requirePermission(req, 'workspace:read');
     const [tenant] = await db.select().from(tenants).where(eq(tenants.id, req.tenantCtx.tenantId));
     if (!tenant) return reply.code(404).send({ error: 'Tenant not found' });
     return {
@@ -156,6 +167,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
   // 1. Projects (Agency Workspace + Onboarding)
   app.get('/api/projects', async (req) => {
+    requirePermission(req, 'workspace:read');
     const rows = await db
       .select()
       .from(projects)
@@ -165,7 +177,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
   });
 
   app.post('/api/projects', async (req, reply) => {
-    requireWriteRole(req.tenantCtx);
+    requirePermission(req, 'projects:manage');
     const body = req.body as {
       name?: string;
       primaryDomain?: string;
@@ -214,6 +226,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
   // 2. Command Centre unified overview
   app.get('/api/projects/:projectId/overview', async (req, reply) => {
+    requirePermission(req, 'workspace:read');
     const { projectId } = req.params as { projectId: string };
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
@@ -309,7 +322,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
   // 3. SEO Intelligence: add keyword
   app.post('/api/projects/:projectId/keywords', async (req, reply) => {
-    requireWriteRole(req.tenantCtx);
+    requirePermission(req, 'research:run');
     const { projectId } = req.params as { projectId: string };
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
@@ -350,7 +363,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
   // 4. Website Intelligence: Live URL Crawl or HTML Paste Audit (SSRF-protected)
   app.post('/api/projects/:projectId/audits', async (req, reply) => {
-    requireWriteRole(req.tenantCtx);
+    requirePermission(req, 'research:run');
     const { projectId } = req.params as { projectId: string };
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
@@ -411,6 +424,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
   // 5. Crawler Log Intelligence
   app.post('/api/projects/:projectId/crawler-logs/analyze', async (req, reply) => {
+    requirePermission(req, 'research:run');
     const { projectId } = req.params as { projectId: string };
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
@@ -423,7 +437,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
   // 6. AI Visibility Probe (Budget-checked + Deduplicated + Honest Provenance)
   app.post('/api/projects/:projectId/visibility/probe', async (req, reply) => {
-    requireWriteRole(req.tenantCtx);
+    requirePermission(req, 'research:run');
     const { projectId } = req.params as { projectId: string };
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
@@ -504,7 +518,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
   // 7. Proprietary SIGNAL 10-Stage Optimisation Loop (Observe -> Diagnose -> Select -> Generate -> Simulate -> Validate -> Approve)
   app.post('/api/projects/:projectId/intelligence/run-loop', async (req, reply) => {
-    requireWriteRole(req.tenantCtx);
+    requirePermission(req, 'research:run');
     const { projectId } = req.params as { projectId: string };
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
@@ -651,6 +665,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
   // 8. Content Studio Documents + Diff + Brief + Factual Gate
   app.get('/api/projects/:projectId/content', async (req, reply) => {
+    requirePermission(req, 'workspace:read');
     const { projectId } = req.params as { projectId: string };
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
@@ -670,7 +685,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
   });
 
   app.post('/api/projects/:projectId/content', async (req, reply) => {
-    requireWriteRole(req.tenantCtx);
+    requirePermission(req, 'content:write');
     const { projectId } = req.params as { projectId: string };
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
@@ -721,7 +736,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
   // 9. Approvals & Controlled Rollback + Strategy Learning (Stages 7-10)
   app.post('/api/approvals/:approvalId/decide', async (req, reply) => {
-    requireWriteRole(req.tenantCtx);
+    requirePermission(req, 'content:approve');
     const { approvalId } = req.params as { approvalId: string };
     const body = req.body as { decision?: 'approved' | 'rejected' | 'rolled_back'; notes?: string };
     if (!body?.decision) return reply.code(400).send({ error: 'decision is required' });
@@ -732,24 +747,24 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       .where(and(eq(approvals.id, approvalId), eq(approvals.tenantId, req.tenantCtx.tenantId)));
     if (!existing) return reply.code(404).send({ error: 'Approval not found' });
 
-    let publishResult = null;
+    // Approval is bound to the exact version that was reviewed. Without a configured publishing
+    // connector nothing is executed, and the response says so rather than claiming publication.
+    let publishResult: { published: false; executionStatus: 'awaiting_connector'; message: string } | null = null;
     if (body.decision === 'approved' && existing.entityType === 'content_publish') {
       const [doc] = await db
         .select()
         .from(contentDocuments)
         .where(and(eq(contentDocuments.id, existing.entityId), eq(contentDocuments.tenantId, req.tenantCtx.tenantId)));
       if (doc) {
-        publishResult = await executeControlledPublish({
-          cmsTarget: 'git_pr',
-          brandName: 'Brand',
-          candidateMarkdown: doc.bodyMarkdown,
-          sourceEvidenceText: doc.bodyMarkdown,
-          approvalStatus: 'approved',
-        });
         await db
           .update(contentDocuments)
-          .set({ status: 'published', publishedAt: new Date(), updatedAt: new Date() })
+          .set({ status: 'approved', updatedAt: new Date() })
           .where(eq(contentDocuments.id, doc.id));
+        publishResult = {
+          published: false,
+          executionStatus: 'awaiting_connector',
+          message: `Approved version ${doc.version}. Connect WordPress, GitHub or a signed webhook in Integrations to publish it.`,
+        };
       }
     }
 
@@ -774,7 +789,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     const [updated] = await db
       .update(approvals)
       .set({
-        status: body.decision === 'approved' ? 'executed' : body.decision,
+        status: body.decision,
         decidedBy: req.tenantCtx.userId,
         decisionNotes: body.notes ?? '',
         decidedAt: new Date(),
@@ -788,7 +803,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
   // Record verified live outcome into Strategy Memory (Stage 10: Learn)
   app.post('/api/strategies/:strategyId/learn', async (req, reply) => {
-    requireWriteRole(req.tenantCtx);
+    requirePermission(req, 'content:approve');
     const { strategyId } = req.params as { strategyId: string };
     const body = req.body as { verifiedLiveLift: number; actualCostCents: number; succeeded: boolean };
 
@@ -829,7 +844,8 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
   });
 
   // Opt-in Benchmarking Network endpoint
-  app.get('/api/benchmarks/network', async () => {
+  app.get('/api/benchmarks/network', async (req) => {
+    requirePermission(req, 'workspace:read');
     const allProjects = await db.select().from(projects);
     const optInTenants = new Set(allProjects.filter((p) => p.benchmarkOptIn).map((p) => p.tenantId));
     const allStrategies = await db.select().from(strategyMemory);
@@ -855,26 +871,37 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
   });
 
   // 10. OVELIO CRM Revenue Webhook Adapter
-  app.post('/api/projects/:projectId/integrations/ovelio/events', async (req, reply) => {
-    requireWriteRole(req.tenantCtx);
-    const { projectId } = req.params as { projectId: string };
-    const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
-    if (!project) return reply.code(404).send({ error: 'Project not found' });
+  type OvelioEventBody = {
+    externalRef: string;
+    eventType: 'referral' | 'enquiry' | 'qualified_lead' | 'conversion';
+    referrer?: string;
+    landingUrl: string;
+    valuePence: number;
+  };
+  const OVELIO_EVENT_TYPES = new Set(['referral', 'enquiry', 'qualified_lead', 'conversion']);
 
-    const body = req.body as {
-      externalRef: string;
-      eventType: 'referral' | 'enquiry' | 'qualified_lead' | 'conversion';
-      referrer?: string;
-      landingUrl: string;
-      valuePence: number;
-    };
-    const norm = normalizeOvelioEvent(body);
-    const id = `rev_${crypto.randomUUID().slice(0, 10)}`;
+  /** Validates, normalises and idempotently stores one OVELIO revenue event (dedup on externalRef). */
+  async function ingestOvelioEvent(tenantId: string, projectId: string, raw: unknown) {
+    const body = (raw ?? {}) as Partial<OvelioEventBody>;
+    if (
+      typeof body.externalRef !== 'string' || !body.externalRef ||
+      !OVELIO_EVENT_TYPES.has(String(body.eventType)) ||
+      typeof body.landingUrl !== 'string' ||
+      !Number.isFinite(body.valuePence) || (body.valuePence as number) < 0
+    ) {
+      throw httpError(400, 'externalRef, eventType, landingUrl and a non-negative valuePence are required');
+    }
+    const [dupe] = await db
+      .select()
+      .from(revenueEvents)
+      .where(and(eq(revenueEvents.tenantId, tenantId), eq(revenueEvents.projectId, projectId), eq(revenueEvents.externalRef, body.externalRef)));
+    if (dupe) return { revenueEvent: dupe, duplicate: true };
+    const norm = normalizeOvelioEvent(body as OvelioEventBody);
     const [created] = await db
       .insert(revenueEvents)
       .values({
-        id,
-        tenantId: req.tenantCtx.tenantId,
+        id: `rev_${crypto.randomUUID().slice(0, 10)}`,
+        tenantId,
         projectId,
         sourceChannel: norm.sourceChannel,
         crmAdapter: norm.crmAdapter,
@@ -886,16 +913,83 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
         occurredAt: norm.occurredAt,
       })
       .returning();
+    return { revenueEvent: created, duplicate: false };
+  }
 
-    return reply.code(201).send({ revenueEvent: created });
+  const ovelioSecretName = (projectId: string) => `webhook_signing_secret:${projectId}`;
+
+  // Authenticated manual import (admins), e.g. backfills.
+  app.post('/api/projects/:projectId/integrations/ovelio/events', async (req, reply) => {
+    requirePermission(req, 'integrations:manage');
+    const { projectId } = req.params as { projectId: string };
+    const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+    const result = await ingestOvelioEvent(req.tenantCtx.tenantId, projectId, req.body);
+    return reply.code(result.duplicate ? 200 : 201).send(result);
+  });
+
+  // Rotates the per-project webhook signing secret. Returned once; stored encrypted.
+  app.post('/api/projects/:projectId/integrations/ovelio/webhook-secret', async (req, reply) => {
+    requirePermission(req, 'integrations:manage');
+    const { projectId } = req.params as { projectId: string };
+    const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+    const secret = `whsec_${crypto.randomBytes(32).toString('base64url')}`;
+    const enc = encryptSecret(secret, masterKey);
+    await db
+      .insert(encryptedSecrets)
+      .values({
+        id: `sec_${crypto.randomUUID().slice(0, 10)}`,
+        tenantId: req.tenantCtx.tenantId,
+        projectId,
+        provider: 'ovelio',
+        keyName: ovelioSecretName(projectId),
+        ...enc,
+      })
+      .onConflictDoUpdate({
+        target: [encryptedSecrets.tenantId, encryptedSecrets.provider, encryptedSecrets.keyName],
+        set: { ...enc, updatedAt: new Date() },
+      });
+    await recordAudit(req.tenantCtx, 'webhook_secret.rotated', 'project', projectId, { provider: 'ovelio' });
+    return reply.code(201).send({
+      signingSecret: secret,
+      endpoint: `/api/webhooks/ovelio/${projectId}`,
+      signature: 'x-signal-signature: sha256=HMAC_SHA256(secret, `${x-signal-timestamp}.${rawBody}`) (hex); timestamp in unix ms, ±5 min',
+      notice: 'Store this secret now. It will not be shown again.',
+    });
+  });
+
+  // Public, signature-authenticated webhook. Tenant is derived from the project, never the caller.
+  app.post('/api/webhooks/ovelio/:projectId', { config: { rateLimit: { max: 120, timeWindow: '1 minute' } } }, async (req, reply) => {
+    const { projectId } = req.params as { projectId: string };
+    const reject = () => reply.code(401).send({ error: 'Invalid webhook signature' });
+    const ts = Number(req.headers['x-signal-timestamp']);
+    const sig = String(req.headers['x-signal-signature'] ?? '');
+    if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > WEBHOOK_TOLERANCE_MS || !sig.startsWith('sha256=')) return reject();
+    const [project] = await db.select().from(projects).where(eq(projects.id, projectId));
+    if (!project) return reject();
+    const [stored] = await db
+      .select()
+      .from(encryptedSecrets)
+      .where(and(eq(encryptedSecrets.tenantId, project.tenantId), eq(encryptedSecrets.provider, 'ovelio'), eq(encryptedSecrets.keyName, ovelioSecretName(projectId))));
+    if (!stored) return reject();
+    const secret = decryptSecret(stored, masterKey);
+    const expected = crypto.createHmac('sha256', secret).update(`${ts}.${req.rawBody ?? ''}`).digest();
+    const provided = Buffer.from(sig.slice(7), 'hex');
+    if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) return reject();
+    const result = await ingestOvelioEvent(project.tenantId, projectId, req.body);
+    return reply.code(result.duplicate ? 200 : 201).send({ accepted: true, duplicate: result.duplicate, id: result.revenueEvent?.id });
   });
 
   // 11. Encrypted Credentials Vault (never returns plaintext)
   app.post('/api/secrets', async (req, reply) => {
-    requireWriteRole(req.tenantCtx);
+    requirePermission(req, 'integrations:manage');
     const body = req.body as { provider?: string; keyName?: string; value?: string; projectId?: string };
     if (!body?.provider || !body?.keyName || !body?.value) {
       return reply.code(400).send({ error: 'provider, keyName, and value are required' });
+    }
+    if (body.projectId && !(await getScopedProject(req.tenantCtx.tenantId, body.projectId))) {
+      return reply.code(404).send({ error: 'Project not found' });
     }
     const enc = encryptSecret(body.value, masterKey);
     const id = `sec_${crypto.randomUUID().slice(0, 10)}`;
@@ -921,6 +1015,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
   });
 
   app.get('/api/secrets', async (req) => {
+    requirePermission(req, 'integrations:manage');
     const rows = await db
       .select({
         id: encryptedSecrets.id,
@@ -935,16 +1030,18 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
   // 12. Tenant Backup & Restore
   app.get('/api/admin/backup', async (req) => {
+    requirePermission(req, 'tenant:admin');
     const bundle = await exportTenantBackup(db, req.tenantCtx.tenantId);
     return bundle;
   });
 
   app.post('/api/admin/restore', async (req, reply) => {
-    requireWriteRole(req.tenantCtx);
+    requirePermission(req, 'tenant:admin');
     const bundle = req.body as Parameters<typeof restoreTenantBackup>[1];
     try {
-      await restoreTenantBackup(db, bundle);
-      return { restored: true, tenantId: bundle.tenantId };
+      await restoreTenantBackup(db, bundle, req.tenantCtx.tenantId);
+      await recordAudit(req.tenantCtx, 'tenant.restored', 'tenant', req.tenantCtx.tenantId);
+      return { restored: true, tenantId: req.tenantCtx.tenantId };
     } catch (err) {
       return reply.code(400).send({ error: err instanceof Error ? err.message : 'Restore failed' });
     }
@@ -952,6 +1049,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
   // 13. Audit Trail
   app.get('/api/audit-logs', async (req) => {
+    requirePermission(req, 'members:manage');
     const rows = await db
       .select()
       .from(auditLogs)

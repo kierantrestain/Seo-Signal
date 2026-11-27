@@ -1,8 +1,8 @@
+import { safeFetch } from './safe-http.js';
 import crypto from 'node:crypto';
 import * as cheerio from 'cheerio';
 import type { Thing, WithContext } from 'schema-dts';
 import {
-  assertSafeOutboundUrl,
   normalizeHostname,
   type DataOrigin,
   type PageAuditResult,
@@ -542,52 +542,18 @@ export function detectSiteLevelDefects(pages: readonly PageAuditResult[]): Techn
 }
 
 /**
- * SSRF-protected live HTTP crawler that fetches a public URL with strict timeout and redirects tracking.
+ * SSRF-protected live HTTP crawler: connect-time DNS validation, re-validated redirects,
+ * bounded body size and strict timeout (see safe-http.ts).
  */
 export async function crawlLiveUrl(rawUrl: string, timeoutMs = 10_000): Promise<PageAuditResult> {
-  const safeUrl = assertSafeOutboundUrl(rawUrl);
-  const start = Date.now();
-  let currentUrl = safeUrl;
-  let hops = 0;
-  let response: Response | null = null;
-
-  while (hops <= 5) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      response = await fetch(currentUrl, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'SIGNAL-SearchAuditBot/1.0 (+https://signal.local/bot)',
-          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
-        },
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (response.status >= 300 && response.status < 400) {
-      const loc = response.headers.get('location');
-      if (!loc) break;
-      const nextUrl = new URL(loc, currentUrl).toString();
-      currentUrl = assertSafeOutboundUrl(nextUrl);
-      hops += 1;
-      continue;
-    }
-    break;
-  }
-
-  const elapsed = Date.now() - start;
-  const html = response ? await response.text() : '';
+  const res = await safeFetch(rawUrl, { timeoutMs });
   return auditHtmlDocument({
-    url: safeUrl,
-    finalUrl: currentUrl,
-    statusCode: response?.status ?? 0,
-    html,
-    responseTimeMs: elapsed,
-    redirectHops: hops,
+    url: new URL(rawUrl.trim()).toString(),
+    finalUrl: res.finalUrl,
+    statusCode: res.status,
+    html: res.body,
+    responseTimeMs: res.elapsedMs,
+    redirectHops: res.redirectHops,
     dataOrigin: 'live_observed',
   });
 }

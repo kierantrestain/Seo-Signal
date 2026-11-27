@@ -2,3 +2,4 @@ export * from './domain.js';
 export * from './domain-matching.js';
 export * from './security.js';
 export * from './cost.js';
+export * from './rbac.js';

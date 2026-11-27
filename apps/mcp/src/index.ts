@@ -1,7 +1,8 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { createDatabase, eq, projects, seedPilotWorkspaces } from '@signal/db';
+import { createDatabase, eq, projects, resolveApiToken } from '@signal/db';
+import { hasPermission } from '@signal/contracts';
 import { analyzeServerLogs, auditHtmlDocument } from '@signal/search-infra';
 import { detectBrandInText, extractCitations } from '@signal/ai-visibility';
 import { evaluateFactualFidelity, simulateContentIntervention } from '@signal/intelligence';
@@ -16,7 +17,12 @@ async function main() {
     databaseUrl: process.env.DATABASE_URL,
     pglitePath: process.env.SIGNAL_PGLITE_PATH ?? '.signal-data/pglite',
   });
-  await seedPilotWorkspaces(dbHandle.db);
+  // The MCP server acts with exactly one tenant-bound API token (create one in Settings → API tokens).
+  // Tool arguments can never select another tenant.
+  const token = process.env.SIGNAL_API_TOKEN;
+  if (!token) throw new Error('SIGNAL_API_TOKEN is required (a tenant-bound SIGNAL API token)');
+  const ctx = await resolveApiToken(dbHandle.db, token);
+  if (!ctx) throw new Error('SIGNAL_API_TOKEN is invalid, expired or revoked');
 
   const server = new Server(
     { name: 'signal-search-intelligence', version: '1.0.0' },
@@ -27,11 +33,8 @@ async function main() {
     tools: [
       {
         name: 'signal_list_projects',
-        description: 'List SIGNAL projects for a tenant with domain, budget, and provenance status.',
-        inputSchema: {
-          type: 'object',
-          properties: { tenantId: { type: 'string', default: 'tenant_signal_agency' } },
-        },
+        description: 'List SIGNAL projects in the workspace bound to this server\'s API token, with domain, budget, and provenance status.',
+        inputSchema: { type: 'object', properties: {} },
       },
       {
         name: 'signal_audit_html',
@@ -93,8 +96,8 @@ async function main() {
     const a = args as Record<string, unknown>;
 
     if (name === 'signal_list_projects') {
-      const tenantId = String(a.tenantId ?? 'tenant_signal_agency');
-      const rows = await dbHandle.db.select().from(projects).where(eq(projects.tenantId, tenantId));
+      if (!hasPermission(ctx.role, 'workspace:read')) throw new Error('FORBIDDEN');
+      const rows = await dbHandle.db.select().from(projects).where(eq(projects.tenantId, ctx.tenantId));
       return { content: [{ type: 'text', text: JSON.stringify(rows, null, 2) }] };
     }
 

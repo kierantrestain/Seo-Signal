@@ -219,24 +219,70 @@ export interface OverviewResponse {
   }>;
 }
 
+export class ApiError extends Error {
+  constructor(message: string, public readonly status: number) {
+    super(message);
+  }
+}
+
+/** Active workspace selector. The server validates it against the user's memberships. */
+let activeTenantId: string | null = null;
+export function setActiveTenant(tenantId: string | null) {
+  activeTenantId = tenantId;
+}
+
+/** Notified when the session is missing or expires, so the UI can return to sign-in. */
+let onUnauthenticated: (() => void) | null = null;
+export function setUnauthenticatedHandler(handler: (() => void) | null) {
+  onUnauthenticated = handler;
+}
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
+    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
-      'x-signal-tenant': 'tenant_signal_agency',
-      'x-signal-user': 'user_owner_1',
-      'x-signal-role': 'owner',
+      // Required by the API for cookie-authenticated writes (CSRF defence).
+      'x-requested-with': 'signal',
+      ...(activeTenantId ? { 'x-signal-tenant': activeTenantId } : {}),
       ...(init?.headers ?? {}),
     },
   });
   const text = await res.text();
-  const data = text ? JSON.parse(text) : {};
+  let data: { error?: string } = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { error: `Unexpected response (${res.status})` };
+  }
+  if (res.status === 401 && !path.startsWith('/api/auth/')) onUnauthenticated?.();
   if (!res.ok) {
-    throw new Error(data.error ?? `Request failed (${res.status})`);
+    throw new ApiError(data.error ?? `Request failed (${res.status})`, res.status);
   }
   return data as T;
 }
+
+export interface MembershipRecord {
+  tenantId: string;
+  tenantName: string;
+  role: 'owner' | 'admin' | 'editor' | 'analyst' | 'viewer';
+}
+
+export interface SessionRecord {
+  user: { id: string; email: string; name: string };
+  memberships: MembershipRecord[];
+}
+
+export const authApi = {
+  status: () => apiFetch<{ needsBootstrap: boolean; bootstrapTokenRequired: boolean }>('/api/auth/status'),
+  me: () => apiFetch<SessionRecord>('/api/auth/me'),
+  login: (email: string, password: string) =>
+    apiFetch<SessionRecord>('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),
+  bootstrap: (payload: { email: string; name: string; password: string; workspaceName: string; bootstrapToken?: string }) =>
+    apiFetch<SessionRecord>('/api/auth/bootstrap', { method: 'POST', body: JSON.stringify(payload) }),
+  logout: () => apiFetch<{ signedOut: boolean }>('/api/auth/logout', { method: 'POST' }),
+};
 
 export const signalApi = {
   getTenant: () => apiFetch<{ tenant: { id: string; name: string; slug: string; licenseTier: string; licenseKeyMasked: string; whiteLabelBrand?: { brandName?: string; reportFooter?: string } } }>('/api/tenant'),

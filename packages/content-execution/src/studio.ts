@@ -210,15 +210,20 @@ export function normalizeOvelioEvent(payload: OvelioWebhookEvent): {
 }
 
 export interface PublishResult {
+  /** True only once an external system confirmed the change. Never inferred. */
   published: boolean;
+  executionStatus: 'awaiting_connector' | 'published_verified' | 'failed';
   cmsTarget: string;
-  commitOrPostRef: string;
+  commitOrPostRef: string | null;
   factualGate: FactualFidelityReport;
   rollbackAvailable: boolean;
+  message: string;
 }
 
 /**
- * Controlled execution gateway: enforces factual fidelity gate and SSRF protection before publishing.
+ * Controlled execution gateway: enforces approval, factual fidelity against *independent* evidence,
+ * and SSRF protection. No CMS connector is implemented yet, so it validates and reports
+ * `awaiting_connector` instead of claiming a publication that never happened.
  */
 export async function executeControlledPublish(params: {
   cmsTarget: 'git_pr' | 'wordpress' | 'webhook';
@@ -228,6 +233,9 @@ export async function executeControlledPublish(params: {
   sourceEvidenceText: string;
   approvalStatus: string;
 }): Promise<PublishResult> {
+  if (!params.sourceEvidenceText.trim() || params.sourceEvidenceText.trim() === params.candidateMarkdown.trim()) {
+    throw new Error('EVIDENCE_REQUIRED: Candidate content must be validated against independent source evidence');
+  }
   if (params.approvalStatus !== 'approved') {
     throw new Error('APPROVAL_REQUIRED: Content cannot be published without an approved gate state');
   }
@@ -249,10 +257,12 @@ export async function executeControlledPublish(params: {
   }
 
   return {
-    published: true,
+    published: false,
+    executionStatus: 'awaiting_connector',
     cmsTarget: params.cmsTarget,
-    commitOrPostRef: `${params.cmsTarget}:${Date.now()}`,
+    commitOrPostRef: null,
     factualGate,
-    rollbackAvailable: true,
+    rollbackAvailable: false,
+    message: `Validated and approved. No ${params.cmsTarget} connector is configured, so nothing was published.`,
   };
 }

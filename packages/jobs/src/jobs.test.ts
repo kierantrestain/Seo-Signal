@@ -1,17 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { createDatabase, eq, jobs, projects, seedPilotWorkspaces } from '@signal/db';
+import { createDatabase, eq, jobs, projects, seedDemoWorkspace } from '@signal/db';
 import { DurableJobQueue } from './queue.js';
 
 describe('@signal/jobs', () => {
   it('deduplicates paid requests via idempotency keys, enforces budgets, recovers crashed leases, and supports cancellation', async () => {
     const handle = await createDatabase({ pglitePath: 'memory://' });
-    const { tenantId, projectIds } = await seedPilotWorkspaces(handle.db);
+    const { tenantId, projectIds } = await seedDemoWorkspace(handle.db);
     const queue = new DurableJobQueue(handle.db);
 
     // 1. Paid request deduplication
     const first = await queue.enqueue({
       tenantId,
-      projectId: projectIds.swdr,
+      projectId: projectIds.drainage,
       type: 'ai_visibility_probe',
       idempotencyKey: 'probe:swdr:chatgpt:2026-11-26',
       payload: { query: 'best no-dig drain repair bristol' },
@@ -19,7 +19,7 @@ describe('@signal/jobs', () => {
     });
     const duplicate = await queue.enqueue({
       tenantId,
-      projectId: projectIds.swdr,
+      projectId: projectIds.drainage,
       type: 'ai_visibility_probe',
       idempotencyKey: 'probe:swdr:chatgpt:2026-11-26',
       payload: { query: 'best no-dig drain repair bristol' },
@@ -33,7 +33,7 @@ describe('@signal/jobs', () => {
     await expect(
       queue.enqueue({
         tenantId,
-        projectId: projectIds.swdr,
+        projectId: projectIds.drainage,
         type: 'bulk_probe',
         idempotencyKey: 'probe:swdr:over-budget',
         payload: {},
@@ -57,15 +57,15 @@ describe('@signal/jobs', () => {
     expect(recovered?.leaseOwner).toBe('worker-2');
 
     // Complete job and verify project spend increments
-    const [beforeProj] = await handle.db.select().from(projects).where(eq(projects.id, projectIds.swdr));
+    const [beforeProj] = await handle.db.select().from(projects).where(eq(projects.id, projectIds.drainage));
     await queue.complete(first.job.id, { cited: true }, 2.6);
-    const [afterProj] = await handle.db.select().from(projects).where(eq(projects.id, projectIds.swdr));
+    const [afterProj] = await handle.db.select().from(projects).where(eq(projects.id, projectIds.drainage));
     expect(afterProj!.monthlySpendCents).toBeCloseTo(beforeProj!.monthlySpendCents + 2.6, 2);
 
     // 4. Cancellation
     const queued2 = await queue.enqueue({
       tenantId,
-      projectId: projectIds.swdr,
+      projectId: projectIds.drainage,
       type: 'site_crawl',
       idempotencyKey: 'crawl:swdr:cancel-me',
       payload: { url: 'https://swdr.co.uk' },

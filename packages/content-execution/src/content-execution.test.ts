@@ -40,8 +40,13 @@ describe('@signal/content-execution', () => {
       sourceEvidenceText: '£150 to £350 WRc MSCC5',
       approvalStatus: 'approved',
     });
-    expect(ok.published).toBe(true);
-    expect(ok.rollbackAvailable).toBe(true);
+    expect(ok.published).toBe(false);
+    expect(ok.executionStatus).toBe('awaiting_connector');
+    expect(ok.commitOrPostRef).toBeNull();
+    await expect(
+      executeControlledPublish({ cmsTarget: 'git_pr', brandName: 'B', candidateMarkdown: 'same', sourceEvidenceText: 'same', approvalStatus: 'approved' }),
+    ).rejects.toThrow(/EVIDENCE_REQUIRED/);
+    expect(ok.rollbackAvailable).toBe(false);
   });
 
   it('audits Agent Commerce readiness, computes diffs, generates briefs, and normalizes OVELIO webhooks', () => {

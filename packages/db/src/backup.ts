@@ -91,10 +91,31 @@ function reviveDates<T extends Record<string, unknown>>(row: T, dateFields: stri
   return copy as T;
 }
 
-export async function restoreTenantBackup(db: SignalDb, bundle: TenantBackupBundle): Promise<void> {
+/**
+ * Restores a bundle into `expectedTenantId` only. Every row must belong to that tenant, so a
+ * crafted bundle can never write into (or create) another tenant.
+ */
+export async function restoreTenantBackup(
+  db: SignalDb,
+  bundle: TenantBackupBundle,
+  expectedTenantId: string,
+): Promise<void> {
+  if (!bundle || typeof bundle !== 'object' || !bundle.data || typeof bundle.sha256 !== 'string') {
+    throw new Error('BACKUP_FORMAT_ERROR: Not a SIGNAL backup bundle');
+  }
   const expected = computeChecksum(bundle.data);
   if (expected !== bundle.sha256) {
     throw new Error('BACKUP_INTEGRITY_ERROR: SHA-256 checksum mismatch');
+  }
+  const tenantRowId = (bundle.data.tenant as { id?: unknown } | undefined)?.id;
+  if (bundle.tenantId !== expectedTenantId || tenantRowId !== expectedTenantId) {
+    throw new Error('BACKUP_TENANT_MISMATCH: Bundle belongs to a different workspace');
+  }
+  for (const [table, rows] of Object.entries(bundle.data)) {
+    if (table === 'tenant' || !Array.isArray(rows)) continue;
+    if (rows.some((r) => (r as { tenantId?: unknown }).tenantId !== expectedTenantId)) {
+      throw new Error(`BACKUP_TENANT_MISMATCH: ${table} contains rows from another workspace`);
+    }
   }
 
   const tenantRow = reviveDates(bundle.data.tenant as Record<string, unknown>, ['createdAt']) as typeof schema.tenants.$inferInsert;

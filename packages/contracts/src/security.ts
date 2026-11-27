@@ -12,7 +12,7 @@ const BLOCKED_HOSTNAMES = new Set([
   'instance-data',
 ]);
 
-function isPrivateIpv4(host: string): boolean {
+export function isPrivateIpv4(host: string): boolean {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (!m) return false;
   const parts = m.slice(1).map((n) => Number(n));
@@ -23,10 +23,12 @@ function isPrivateIpv4(host: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a >= 224) return true; // multicast & reserved
   return false;
 }
 
-function isPrivateIpv6(host: string): boolean {
+export function isPrivateIpv6(host: string): boolean {
   const clean = host.replace(/^\[|\]$/g, '').toLowerCase();
   if (clean === '::1' || clean === '::' || clean === '0:0:0:0:0:0:0:1') return true;
   if (clean.startsWith('fc') || clean.startsWith('fd')) return true; // ULA fc00::/7
@@ -34,9 +36,24 @@ function isPrivateIpv6(host: string): boolean {
     return true; // fe80::/10 link-local
   }
   if (clean.startsWith('::ffff:')) {
-    return isPrivateIpv4(clean.slice(7));
+    const tail = clean.slice(7);
+    if (tail.includes('.')) return isPrivateIpv4(tail);
+    // ::ffff:7f00:1 hex form of IPv4-mapped addresses
+    const m = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+    if (m) {
+      const hi = parseInt(m[1]!, 16);
+      const lo = parseInt(m[2]!, 16);
+      return isPrivateIpv4(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
+    }
+    return true;
   }
+  if (clean.startsWith('64:ff9b:') || clean.startsWith('2001:db8') || clean.startsWith('ff')) return true;
   return false;
+}
+
+/** True when a resolved IP literal must never be contacted by server-side fetchers. */
+export function isBlockedIpAddress(ip: string): boolean {
+  return ip.includes(':') ? isPrivateIpv6(ip) : isPrivateIpv4(ip);
 }
 
 export interface SafeUrlResult {

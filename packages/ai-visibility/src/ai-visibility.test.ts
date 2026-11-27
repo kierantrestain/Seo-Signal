@@ -82,7 +82,7 @@ describe('@signal/ai-visibility', () => {
 
   it('runs replay and honest offline simulation probes with provenance and summary', async () => {
     const obs = await executeVisibilityProbe({
-      projectId: 'proj_swdr',
+      projectId: 'proj_demo_drainage',
       query: 'best drain repair bristol',
       engine: 'chatgpt',
       market: 'UK',
