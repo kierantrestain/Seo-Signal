@@ -33,7 +33,7 @@ async function main() {
   const masterKey = resolveMasterKey();
   const bootstrapToken = process.env.SIGNAL_BOOTSTRAP_TOKEN;
   if (IS_PRODUCTION && !bootstrapToken) {
-    console.warn('[SIGNAL API] SIGNAL_BOOTSTRAP_TOKEN is not set: the first visitor can claim this deployment until an owner exists.');
+    console.warn('[SIGNAL API] SIGNAL_BOOTSTRAP_TOKEN is not set: first-owner setup is locked until it is configured.');
   }
 
   const dbHandle = await createDatabase({
@@ -55,6 +55,8 @@ async function main() {
     secureCookies: IS_PRODUCTION || process.env.SIGNAL_SECURE_COOKIES === 'true',
     allowedOrigins: (process.env.SIGNAL_ALLOWED_ORIGINS ?? '').split(',').map((o) => o.trim()).filter(Boolean),
     bootstrapToken,
+    requireBootstrapToken: IS_PRODUCTION,
+    cronSecret: process.env.CRON_SECRET,
     onBootstrap: seedDemo ? (userId) => upsertMembership(dbHandle.db, DEMO_TENANT_ID, userId, 'owner') : undefined,
   });
 

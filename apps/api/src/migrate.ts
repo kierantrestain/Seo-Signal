@@ -1,0 +1,14 @@
+import { migratePostgres } from '@signal/db';
+
+/** Applies pending migrations over the direct (unpooled) connection. Safe to run concurrently. */
+const url = process.env.DATABASE_URL_UNPOOLED ?? process.env.DATABASE_URL;
+if (!url) {
+  console.error('[SIGNAL migrate] DATABASE_URL_UNPOOLED or DATABASE_URL is required');
+  process.exit(1);
+}
+migratePostgres(url)
+  .then(({ applied }) => console.log(`[SIGNAL migrate] ${applied.length ? `applied ${applied.join(', ')}` : 'up to date'}`))
+  .catch((err) => {
+    console.error('[SIGNAL migrate] failed:', err instanceof Error ? err.message : err);
+    process.exit(1);
+  });

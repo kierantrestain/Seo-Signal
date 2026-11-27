@@ -20,7 +20,9 @@ export interface ProviderProbeRequest {
   brandDomains: readonly string[];
   competitors: ReadonlyArray<{ name: string; domain: string }>;
   apiKeys?: Partial<Record<'openai' | 'anthropic' | 'google' | 'perplexity' | 'xai' | 'dataforseo', string>>;
-  /** Optional raw evidence response injected for deterministic evaluation / replay */
+  /** Explicit opt-in for a labelled simulation. Never used as a silent fallback. */
+  allowSimulation?: boolean;
+  /** User-supplied answer text (e.g. pasted from a consumer app). Stored as `imported`, never `live_observed`. */
   replayResponse?: {
     text: string;
     structuredCitations?: Array<{ url: string; title?: string }>;
@@ -121,6 +123,43 @@ export const ENGINE_CAPABILITIES: Readonly<Record<EngineId, EngineCapability>> =
   },
 };
 
+/** Engines with a working live adapter today. Everything else is reported unavailable. */
+export const LIVE_ENGINES: ReadonlySet<EngineId> = new Set<EngineId>(['perplexity', 'chatgpt']);
+
+export class ProviderUnavailableError extends Error {
+  readonly code = 'PROVIDER_UNAVAILABLE';
+  constructor(
+    message: string,
+    public readonly remediation: string,
+  ) {
+    super(message);
+  }
+}
+
+/** Reports whether a live probe can run, and if not, exactly why and how to fix it. */
+export function probeAvailability(
+  engine: EngineId,
+  apiKeys: ProviderProbeRequest['apiKeys'],
+): { available: true } | { available: false; reason: string; remediation: string } {
+  const cap = ENGINE_CAPABILITIES[engine];
+  if (!cap) return { available: false, reason: `Unknown engine ${engine}`, remediation: 'Choose a supported engine.' };
+  if (!LIVE_ENGINES.has(engine)) {
+    return {
+      available: false,
+      reason: `${cap.displayName} has no live adapter yet`,
+      remediation: 'Import answers you collected manually, or monitor a supported engine (Perplexity, ChatGPT).',
+    };
+  }
+  if (!apiKeys?.[cap.requiredSecretKey]) {
+    return {
+      available: false,
+      reason: `No ${cap.requiredSecretKey} API key is stored for this workspace`,
+      remediation: `Add a ${cap.requiredSecretKey} API key in Settings → Integrations.`,
+    };
+  }
+  return { available: true };
+}
+
 /**
  * Executes a compliant provider probe (live BYOK API when key is supplied, or
  * deterministic replay/simulation when running offline without paid credentials).
@@ -143,15 +182,20 @@ export async function executeVisibilityProbe(
     rawText = req.replayResponse.text;
     structuredCitations = req.replayResponse.structuredCitations ?? [];
     providerVersion = req.replayResponse.providerVersion ?? cap.pricingKey;
-    dataOrigin = req.replayResponse.dataOrigin ?? 'live_observed';
-    collectionMethod = cap.collectionMethod;
+    dataOrigin = req.replayResponse.dataOrigin ?? 'imported';
+    collectionMethod = dataOrigin === 'imported' ? 'manual_import' : cap.collectionMethod;
     tokensIn = Math.ceil(req.query.length / 4) + 120;
     tokensOut = Math.ceil(rawText.length / 4);
   } else {
+    const availability = probeAvailability(req.engine, req.apiKeys);
+    if (!availability.available && !req.allowSimulation) {
+      throw new ProviderUnavailableError(availability.reason, availability.remediation);
+    }
     const apiKey = req.apiKeys?.[cap.requiredSecretKey];
     if (apiKey && req.engine === 'perplexity') {
       const resp = await fetch('https://api.perplexity.ai/chat/completions', {
         method: 'POST',
+        signal: AbortSignal.timeout(45_000),
         headers: {
           Authorization: `Bearer ${apiKey}`,
           'Content-Type': 'application/json',
@@ -182,6 +226,7 @@ export async function executeVisibilityProbe(
     } else if (apiKey && req.engine === 'chatgpt') {
       const resp = await fetch('https://api.openai.com/v1/responses', {
         method: 'POST',
+        signal: AbortSignal.timeout(45_000),
         headers: {
           Authorization: `Bearer ${apiKey}`,
           'Content-Type': 'application/json',
@@ -206,7 +251,7 @@ export async function executeVisibilityProbe(
       dataOrigin = 'live_observed';
       collectionMethod = 'api_grounded';
     } else {
-      // Honest offline simulation mode when no live API key is configured
+      // Explicitly requested simulation only (allowSimulation). Labelled simulated, zero cost.
       const comp = req.competitors[0];
       rawText =
         `[Simulated ${cap.displayName} probe — configure ${cap.requiredSecretKey.toUpperCase()}_API_KEY for live responses] ` +

@@ -275,7 +275,7 @@ export interface SessionRecord {
 }
 
 export const authApi = {
-  status: () => apiFetch<{ needsBootstrap: boolean; bootstrapTokenRequired: boolean }>('/api/auth/status'),
+  status: () => apiFetch<{ needsBootstrap: boolean; bootstrapTokenRequired: boolean; setupBlocked?: boolean }>('/api/auth/status'),
   me: () => apiFetch<SessionRecord>('/api/auth/me'),
   login: (email: string, password: string) =>
     apiFetch<SessionRecord>('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),

@@ -22,6 +22,7 @@ type GateState =
   | { kind: 'loading' }
   | { kind: 'unreachable'; message: string }
   | { kind: 'setup'; tokenRequired: boolean }
+  | { kind: 'locked' }
   | { kind: 'signin' }
   | { kind: 'ready'; session: SessionRecord };
 
@@ -51,7 +52,9 @@ export function AuthGate({ children }: { children: (ctx: SessionContextValue) =>
       }
       try {
         const s = await authApi.status();
-        setState(s.needsBootstrap ? { kind: 'setup', tokenRequired: s.bootstrapTokenRequired } : { kind: 'signin' });
+        setState(
+          !s.needsBootstrap ? { kind: 'signin' } : s.setupBlocked ? { kind: 'locked' } : { kind: 'setup', tokenRequired: s.bootstrapTokenRequired },
+        );
       } catch (e) {
         setState({ kind: 'unreachable', message: e instanceof Error ? e.message : 'SIGNAL API unavailable' });
       }
@@ -90,6 +93,20 @@ export function AuthGate({ children }: { children: (ctx: SessionContextValue) =>
               <VStack gap={4} hAlign="stretch">
                 <Banner status="error" title="Cannot reach SIGNAL" description={state.message} />
                 <Button label="Try again" variant="primary" onClick={() => void refresh()} />
+              </VStack>
+            </Card>
+          )}
+          {state.kind === 'locked' && (
+            <Card padding={8} width="100%">
+              <VStack gap={3} hAlign="stretch">
+                <Heading level={2} accessibilityLevel={1}>
+                  Setup is locked
+                </Heading>
+                <Text color="secondary">
+                  This deployment has no owner yet, and first-time setup is disabled until the server administrator sets
+                  SIGNAL_BOOTSTRAP_TOKEN. Once it is set, reload this page and enter the token to create the owner account.
+                </Text>
+                <Button label="Check again" variant="secondary" onClick={() => void refresh()} />
               </VStack>
             </Card>
           )}

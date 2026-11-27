@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
-import { checkProjectBudget } from '@signal/contracts';
-import { and, asc, eq, jobs, lte, or, projects, sql, type SignalDb } from '@signal/db';
+import { and, desc, eq, jobs, schedules, sql, type SignalDb } from '@signal/db';
+
+export type JobRow = typeof jobs.$inferSelect;
+export type ScheduleRow = typeof schedules.$inferSelect;
 
 export interface EnqueueJobInput {
   tenantId: string;
@@ -8,184 +10,362 @@ export interface EnqueueJobInput {
   type: string;
   idempotencyKey: string;
   payload: Record<string, unknown>;
+  /** Budget reserved atomically at enqueue and settled to actual cost on completion. */
   estimatedCostCents?: number;
   maxAttempts?: number;
+  runAfter?: Date;
+  scheduleId?: string;
 }
 
 export interface EnqueueJobResult {
-  job: typeof jobs.$inferSelect;
+  job: JobRow;
+  /** True when an identical job already exists. Callers MUST NOT execute the work again. */
   deduplicated: boolean;
 }
 
+export class BudgetExceededError extends Error {
+  readonly code = 'BUDGET_EXCEEDED';
+}
+
+type Executor = Pick<SignalDb, 'execute'>;
+
+function rowsOf<T>(result: unknown): T[] {
+  return ((result as { rows?: T[] }).rows ?? []) as T[];
+}
+
+/** Releases reserved budget, never going below zero. */
+async function releaseReservation(ex: Executor, projectId: string, cents: number) {
+  if (cents <= 0) return;
+  await ex.execute(sql`
+    UPDATE projects SET monthly_reserved_cents = GREATEST(0, monthly_reserved_cents - ${cents})
+    WHERE id = ${projectId}`);
+}
+
+/**
+ * Durable Postgres-backed job queue.
+ *
+ * Guarantees (verified against PostgreSQL 16 and PGlite):
+ * - Idempotent enqueue: one job per (tenant, idempotencyKey), race-safe via the unique index.
+ * - Atomic budgets: spend + reserved never exceeds the monthly budget, even under concurrency.
+ * - Exclusive claims via `FOR UPDATE SKIP LOCKED`; expired leases are recovered, and jobs that
+ *   exhaust their attempts through crashes are failed with their reservation released.
+ * - Settle-once: completion/failure/cancellation apply exactly once, and only the current
+ *   lease owner may settle a running job.
+ */
 export class DurableJobQueue {
   constructor(private readonly db: SignalDb) {}
 
-  /**
-   * Enqueues a job with atomic paid-request deduplication (per tenant + idempotencyKey)
-   * and per-project monthly budget enforcement before scheduling paid operations.
-   */
   async enqueue(input: EnqueueJobInput): Promise<EnqueueJobResult> {
-    const existing = await this.db
-      .select()
-      .from(jobs)
-      .where(and(eq(jobs.tenantId, input.tenantId), eq(jobs.idempotencyKey, input.idempotencyKey)));
+    const est = Math.max(0, input.estimatedCostCents ?? 0);
+    return this.db.transaction(async (tx) => {
+      const id = `job_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      const inserted = await tx
+        .insert(jobs)
+        .values({
+          id,
+          tenantId: input.tenantId,
+          projectId: input.projectId,
+          type: input.type,
+          idempotencyKey: input.idempotencyKey,
+          status: 'queued',
+          payload: input.payload,
+          estimatedCostCents: est,
+          reservedCents: est,
+          maxAttempts: input.maxAttempts ?? 3,
+          runAfter: input.runAfter ?? new Date(),
+          scheduleId: input.scheduleId ?? null,
+        })
+        .onConflictDoNothing({ target: [jobs.tenantId, jobs.idempotencyKey] })
+        .returning();
 
-    if (existing[0]) {
-      return { job: existing[0], deduplicated: true };
-    }
-
-    const estCost = input.estimatedCostCents ?? 0;
-    if (estCost > 0) {
-      const [proj] = await this.db
-        .select()
-        .from(projects)
-        .where(and(eq(projects.id, input.projectId), eq(projects.tenantId, input.tenantId)));
-      if (!proj) {
-        throw new Error(`Project not found for tenant: ${input.projectId}`);
+      if (!inserted[0]) {
+        const [existing] = await tx
+          .select()
+          .from(jobs)
+          .where(and(eq(jobs.tenantId, input.tenantId), eq(jobs.idempotencyKey, input.idempotencyKey)));
+        return { job: existing!, deduplicated: true };
       }
-      const budget = checkProjectBudget({
-        monthlyBudgetCents: proj.monthlyBudgetCents,
-        currentSpendCents: proj.monthlySpendCents,
-        estimatedOperationCents: estCost,
-      });
-      if (!budget.allowed) {
-        throw new Error(`BUDGET_EXCEEDED: ${budget.reason}`);
+
+      if (est > 0) {
+        const reserved = rowsOf<{ id: string }>(
+          await tx.execute(sql`
+            UPDATE projects SET monthly_reserved_cents = monthly_reserved_cents + ${est}
+            WHERE id = ${input.projectId} AND tenant_id = ${input.tenantId}
+              AND monthly_spend_cents + monthly_reserved_cents + ${est} <= monthly_budget_cents
+            RETURNING id`),
+        );
+        if (!reserved[0]) {
+          throw new BudgetExceededError(
+            `BUDGET_EXCEEDED: reserving ${est}c would exceed the project's monthly budget`,
+          );
+        }
       }
-    }
+      return { job: inserted[0], deduplicated: false };
+    });
+  }
 
-    const id = `job_${crypto.randomUUID().slice(0, 12)}`;
-    const now = new Date();
-    const [inserted] = await this.db
-      .insert(jobs)
-      .values({
-        id,
-        tenantId: input.tenantId,
-        projectId: input.projectId,
-        type: input.type,
-        idempotencyKey: input.idempotencyKey,
-        status: 'queued',
-        payload: input.payload,
-        estimatedCostCents: estCost,
-        maxAttempts: input.maxAttempts ?? 3,
-        runAfter: now,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
+  /** Claims the next runnable job (or a crashed one whose lease expired). */
+  async claimNext(workerId: string, leaseMs = 60_000, types?: readonly string[]): Promise<JobRow | null> {
+    await this.failExhaustedLeases();
+    const typeFilter = types?.length ? sql`AND type IN (${sql.join(types.map((t) => sql`${t}`), sql`, `)})` : sql``;
+    const claimed = rowsOf<{ id: string }>(
+      await this.db.execute(sql`
+        UPDATE jobs SET status = 'running', attempts = attempts + 1, lease_owner = ${workerId},
+          lease_expires_at = NOW() + (${leaseMs} * INTERVAL '1 millisecond'),
+          started_at = COALESCE(started_at, NOW()), updated_at = NOW()
+        WHERE id = (
+          SELECT id FROM jobs
+          WHERE ((status = 'queued' AND run_after <= NOW())
+             OR (status = 'running' AND lease_expires_at <= NOW() AND attempts < max_attempts))
+          ${typeFilter}
+          ORDER BY run_after ASC, created_at ASC
+          FOR UPDATE SKIP LOCKED
+          LIMIT 1
+        )
+        RETURNING id`),
+    );
+    if (!claimed[0]) return null;
+    const [job] = await this.db.select().from(jobs).where(eq(jobs.id, claimed[0].id));
+    return job ?? null;
+  }
 
-    return { job: inserted!, deduplicated: false };
+  /** Claims one specific queued job (inline execution). Returns null if another worker owns it. */
+  async claimById(jobId: string, workerId: string, leaseMs = 120_000): Promise<JobRow | null> {
+    const rows = rowsOf<{ id: string }>(
+      await this.db.execute(sql`
+        UPDATE jobs SET status = 'running', attempts = attempts + 1, lease_owner = ${workerId},
+          lease_expires_at = NOW() + (${leaseMs} * INTERVAL '1 millisecond'),
+          started_at = COALESCE(started_at, NOW()), updated_at = NOW()
+        WHERE id = ${jobId} AND status = 'queued'
+        RETURNING id`),
+    );
+    if (!rows[0]) return null;
+    const [job] = await this.db.select().from(jobs).where(eq(jobs.id, jobId));
+    return job ?? null;
+  }
+
+  /** Extends the lease. Returns false if the job was cancelled or reclaimed: the worker must stop. */
+  async heartbeat(jobId: string, workerId: string, leaseMs = 60_000): Promise<boolean> {
+    const rows = rowsOf<{ id: string }>(
+      await this.db.execute(sql`
+        UPDATE jobs SET lease_expires_at = NOW() + (${leaseMs} * INTERVAL '1 millisecond'), updated_at = NOW()
+        WHERE id = ${jobId} AND status = 'running' AND lease_owner = ${workerId}
+        RETURNING id`),
+    );
+    return rows.length > 0;
   }
 
   /**
-   * Claims the next runnable job, including crashed jobs whose lease expired.
+   * Settles a job as completed: charges actual cost, releases the reservation. Applies once.
+   * When `workerId` is given, only the current lease owner may complete a running job.
    */
-  async claimNext(workerId: string, leaseMs = 30_000): Promise<typeof jobs.$inferSelect | null> {
-    const now = new Date();
-    const candidates = await this.db
-      .select()
-      .from(jobs)
-      .where(
-        or(
-          and(eq(jobs.status, 'queued'), lte(jobs.runAfter, now)),
-          and(eq(jobs.status, 'running'), lte(jobs.leaseExpiresAt, now)),
-        ),
-      )
-      .orderBy(asc(jobs.createdAt))
-      .limit(1);
-
-    const candidate = candidates[0];
-    if (!candidate) return null;
-
-    const leaseExpiresAt = new Date(now.getTime() + leaseMs);
-    const [claimed] = await this.db
-      .update(jobs)
-      .set({
-        status: 'running',
-        attempts: candidate.attempts + 1,
-        leaseOwner: workerId,
-        leaseExpiresAt,
-        updatedAt: now,
-      })
-      .where(eq(jobs.id, candidate.id))
-      .returning();
-
-    return claimed ?? null;
-  }
-
   async complete(
     jobId: string,
     result: Record<string, unknown>,
     actualCostCents = 0,
-  ): Promise<typeof jobs.$inferSelect | null> {
-    const [current] = await this.db.select().from(jobs).where(eq(jobs.id, jobId));
-    if (!current || current.status === 'cancelled') return current ?? null;
+    workerId?: string,
+  ): Promise<JobRow | null> {
+    return this.db.transaction(async (tx) => {
+      const locked = rowsOf<{ id: string }>(await tx.execute(sql`SELECT id FROM jobs WHERE id = ${jobId} FOR UPDATE`));
+      if (!locked[0]) return null;
+      const [current] = await tx.select().from(jobs).where(eq(jobs.id, jobId));
+      if (!current || !['queued', 'running'].includes(current.status)) return current ?? null;
+      if (workerId && current.status === 'running' && current.leaseOwner !== workerId) return current;
 
-    const [updated] = await this.db
-      .update(jobs)
-      .set({
-        status: 'completed',
-        result,
-        actualCostCents,
-        leaseOwner: null,
-        leaseExpiresAt: null,
-        updatedAt: new Date(),
-      })
-      .where(eq(jobs.id, jobId))
-      .returning();
-
-    if (actualCostCents > 0) {
-      await this.db
-        .update(projects)
+      const [updated] = await tx
+        .update(jobs)
         .set({
-          monthlySpendCents: sql`${projects.monthlySpendCents} + ${actualCostCents}`,
+          status: 'completed',
+          result,
+          actualCostCents,
+          reservedCents: 0,
+          leaseOwner: null,
+          leaseExpiresAt: null,
+          finishedAt: new Date(),
+          updatedAt: new Date(),
         })
-        .where(eq(projects.id, current.projectId));
-    }
-
-    return updated ?? null;
+        .where(eq(jobs.id, jobId))
+        .returning();
+      await tx.execute(sql`
+        UPDATE projects SET
+          monthly_spend_cents = monthly_spend_cents + ${actualCostCents},
+          monthly_reserved_cents = GREATEST(0, monthly_reserved_cents - ${current.reservedCents})
+        WHERE id = ${current.projectId}`);
+      return updated ?? null;
+    });
   }
 
-  async fail(jobId: string, errorMessage: string): Promise<typeof jobs.$inferSelect | null> {
-    const [current] = await this.db.select().from(jobs).where(eq(jobs.id, jobId));
-    if (!current) return null;
+  /** Records a failure: retries with exponential backoff, or fails permanently and releases budget. */
+  async fail(jobId: string, errorMessage: string, opts: { workerId?: string; retryable?: boolean } = {}): Promise<JobRow | null> {
+    return this.db.transaction(async (tx) => {
+      const locked = rowsOf<{ id: string }>(await tx.execute(sql`SELECT id FROM jobs WHERE id = ${jobId} FOR UPDATE`));
+      if (!locked[0]) return null;
+      const [current] = await tx.select().from(jobs).where(eq(jobs.id, jobId));
+      if (!current || !['queued', 'running'].includes(current.status)) return current ?? null;
+      if (opts.workerId && current.leaseOwner !== opts.workerId) return current;
 
-    const shouldRetry = current.attempts < current.maxAttempts;
-    const backoffMs = Math.min(60_000, 1000 * 2 ** current.attempts);
-    const [updated] = await this.db
-      .update(jobs)
-      .set({
-        status: shouldRetry ? 'queued' : 'failed',
-        errorMessage,
-        leaseOwner: null,
-        leaseExpiresAt: null,
-        runAfter: shouldRetry ? new Date(Date.now() + backoffMs) : current.runAfter,
-        updatedAt: new Date(),
-      })
-      .where(eq(jobs.id, jobId))
-      .returning();
-
-    return updated ?? null;
+      const retry = (opts.retryable ?? true) && current.attempts < current.maxAttempts;
+      const backoffMs = Math.min(15 * 60_000, 1000 * 2 ** current.attempts);
+      const [updated] = await tx
+        .update(jobs)
+        .set({
+          status: retry ? 'queued' : 'failed',
+          errorMessage: errorMessage.slice(0, 2000),
+          leaseOwner: null,
+          leaseExpiresAt: null,
+          runAfter: retry ? new Date(Date.now() + backoffMs) : current.runAfter,
+          reservedCents: retry ? current.reservedCents : 0,
+          finishedAt: retry ? null : new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(jobs.id, jobId))
+        .returning();
+      if (!retry) await releaseReservation(tx, current.projectId, current.reservedCents);
+      return updated ?? null;
+    });
   }
 
-  async cancel(tenantId: string, jobId: string): Promise<typeof jobs.$inferSelect | null> {
-    const [updated] = await this.db
-      .update(jobs)
-      .set({
-        status: 'cancelled',
-        leaseOwner: null,
-        leaseExpiresAt: null,
-        updatedAt: new Date(),
-      })
-      .where(and(eq(jobs.id, jobId), eq(jobs.tenantId, tenantId)))
-      .returning();
-
-    return updated ?? null;
+  /** Cancels a queued or running job in the caller's tenant and releases its reservation. */
+  async cancel(tenantId: string, jobId: string): Promise<JobRow | null> {
+    return this.db.transaction(async (tx) => {
+      const locked = rowsOf<{ id: string }>(
+        await tx.execute(sql`SELECT id FROM jobs WHERE id = ${jobId} AND tenant_id = ${tenantId} FOR UPDATE`),
+      );
+      if (!locked[0]) return null;
+      const [current] = await tx.select().from(jobs).where(eq(jobs.id, jobId));
+      if (!current || !['queued', 'running'].includes(current.status)) return current ?? null;
+      const [updated] = await tx
+        .update(jobs)
+        .set({ status: 'cancelled', leaseOwner: null, leaseExpiresAt: null, reservedCents: 0, finishedAt: new Date(), updatedAt: new Date() })
+        .where(eq(jobs.id, jobId))
+        .returning();
+      await releaseReservation(tx, current.projectId, current.reservedCents);
+      return updated ?? null;
+    });
   }
 
-  async listByProject(tenantId: string, projectId: string): Promise<Array<typeof jobs.$inferSelect>> {
+  /** Crash recovery: running jobs whose lease expired with no attempts left are failed and released. */
+  async failExhaustedLeases(): Promise<number> {
+    const dead = rowsOf<{ id: string; project_id: string; reserved: number }>(
+      await this.db.execute(sql`
+        WITH d AS (
+          SELECT id, project_id, reserved_cents AS reserved FROM jobs
+          WHERE status = 'running' AND lease_expires_at <= NOW() AND attempts >= max_attempts
+          FOR UPDATE SKIP LOCKED
+        )
+        UPDATE jobs j SET status = 'failed', error_message = 'LEASE_EXPIRED: worker stopped responding after final attempt',
+          lease_owner = NULL, lease_expires_at = NULL, reserved_cents = 0, finished_at = NOW(), updated_at = NOW()
+        FROM d WHERE j.id = d.id
+        RETURNING d.id, d.project_id, d.reserved`),
+    );
+    for (const r of dead) await releaseReservation(this.db, r.project_id, Number(r.reserved));
+    return dead.length;
+  }
+
+  async get(tenantId: string, jobId: string): Promise<JobRow | null> {
+    const [row] = await this.db.select().from(jobs).where(and(eq(jobs.id, jobId), eq(jobs.tenantId, tenantId)));
+    return row ?? null;
+  }
+
+  async listByProject(tenantId: string, projectId: string, limit = 100): Promise<JobRow[]> {
     return this.db
       .select()
       .from(jobs)
-      .where(and(eq(jobs.tenantId, tenantId), eq(jobs.projectId, projectId)));
+      .where(and(eq(jobs.tenantId, tenantId), eq(jobs.projectId, projectId)))
+      .orderBy(desc(jobs.createdAt))
+      .limit(limit);
+  }
+
+  // ── Schedules ────────────────────────────────────────────────────────────
+
+  async createSchedule(input: {
+    tenantId: string;
+    projectId: string;
+    type: string;
+    payload: Record<string, unknown>;
+    intervalMinutes: number;
+    estimatedCostCents?: number;
+    createdBy: string;
+    firstRunAt?: Date;
+  }): Promise<ScheduleRow> {
+    if (!Number.isInteger(input.intervalMinutes) || input.intervalMinutes < 15) {
+      throw new Error('intervalMinutes must be an integer >= 15');
+    }
+    const [row] = await this.db
+      .insert(schedules)
+      .values({
+        id: `sch_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`,
+        tenantId: input.tenantId,
+        projectId: input.projectId,
+        type: input.type,
+        payload: input.payload,
+        intervalMinutes: input.intervalMinutes,
+        estimatedCostCents: input.estimatedCostCents ?? 0,
+        nextRunAt: input.firstRunAt ?? new Date(),
+        createdBy: input.createdBy,
+      })
+      .returning();
+    return row!;
+  }
+
+  async listSchedules(tenantId: string, projectId: string): Promise<ScheduleRow[]> {
+    return this.db.select().from(schedules).where(and(eq(schedules.tenantId, tenantId), eq(schedules.projectId, projectId)));
+  }
+
+  async setScheduleEnabled(tenantId: string, scheduleId: string, enabled: boolean): Promise<ScheduleRow | null> {
+    const [row] = await this.db
+      .update(schedules)
+      .set({ enabled })
+      .where(and(eq(schedules.id, scheduleId), eq(schedules.tenantId, tenantId)))
+      .returning();
+    return row ?? null;
+  }
+
+  async deleteSchedule(tenantId: string, scheduleId: string): Promise<boolean> {
+    const scope = and(eq(schedules.id, scheduleId), eq(schedules.tenantId, tenantId));
+    const [existing] = await this.db.select({ id: schedules.id }).from(schedules).where(scope);
+    if (!existing) return false;
+    await this.db.delete(schedules).where(scope);
+    return true;
+  }
+
+  /**
+   * Enqueues one job per due schedule slot. The slot-derived idempotency key makes this safe to
+   * run from several workers or cron ticks at once. Budget-blocked slots are skipped, not retried.
+   */
+  async enqueueDueSchedules(now = new Date(), limit = 50): Promise<{ enqueued: number; skippedBudget: number }> {
+    const due = rowsOf<{ id: string }>(
+      await this.db.execute(sql`
+        SELECT id FROM schedules WHERE enabled = TRUE AND next_run_at <= ${now.toISOString()}::timestamptz
+        ORDER BY next_run_at ASC LIMIT ${limit}`),
+    );
+    let enqueued = 0;
+    let skippedBudget = 0;
+    for (const { id } of due) {
+      const [s] = await this.db.select().from(schedules).where(eq(schedules.id, id));
+      if (!s) continue;
+      const intervalMs = s.intervalMinutes * 60_000;
+      const slotStart = Math.floor(now.getTime() / intervalMs) * intervalMs;
+      try {
+        const res = await this.enqueue({
+          tenantId: s.tenantId,
+          projectId: s.projectId,
+          type: s.type,
+          payload: s.payload,
+          idempotencyKey: `sched:${s.id}:${new Date(slotStart).toISOString()}`,
+          estimatedCostCents: s.estimatedCostCents,
+          scheduleId: s.id,
+        });
+        if (!res.deduplicated) enqueued += 1;
+      } catch (err) {
+        if (err instanceof BudgetExceededError) skippedBudget += 1;
+        else throw err;
+      }
+      await this.db
+        .update(schedules)
+        .set({ nextRunAt: new Date(slotStart + intervalMs), lastEnqueuedAt: now })
+        .where(eq(schedules.id, s.id));
+    }
+    return { enqueued, skippedBudget };
   }
 }

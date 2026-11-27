@@ -21,11 +21,16 @@
     "test:e2e": "playwright test",
     "test:python": "python3 -m unittest discover -s workers/python-research/tests -v",
     "check": "pnpm typecheck && pnpm test && pnpm test:benchmarks && pnpm test:python",
-    "db:seed": "tsx packages/db/src/seed.ts"
+    "db:seed": "tsx packages/db/src/seed.ts",
+    "db:migrate": "pnpm --filter @signal/api migrate",
+    "worker": "pnpm --filter @signal/api exec tsx src/worker.ts",
+    "build:vercel": "node scripts/build-vercel.mjs",
+    "test:pg": "SIGNAL_TEST_PG_ADMIN_URL=${SIGNAL_TEST_PG_ADMIN_URL:-postgres://signal@localhost:5544/postgres} vitest run packages/jobs packages/db"
   },
   "devDependencies": {
     "@astryxdesign/cli": "0.7.17",
     "@types/node": "^22.15.0",
+    "esbuild": "0.25.12",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3",
     "vitest": "^3.1.3"

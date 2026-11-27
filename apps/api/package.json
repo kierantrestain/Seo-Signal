@@ -5,9 +5,12 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "start": "node dist/server.js",
+    "start": "node dist/server.mjs",
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc --noEmit -p tsconfig.json"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "bundle": "node bundle.mjs",
+    "worker": "node dist/worker.mjs",
+    "migrate": "tsx src/migrate.ts"
   },
   "dependencies": {
     "@signal/contracts": "workspace:*",

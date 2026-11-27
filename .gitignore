@@ -12,3 +12,5 @@ __pycache__/
 .pytest_cache/
 playwright-report/
 test-results/
+.vercel/
+apps/api/dist/

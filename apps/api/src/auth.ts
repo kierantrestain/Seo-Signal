@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   AuthError,
@@ -39,6 +40,7 @@ const PUBLIC_ROUTES = new Set([
   'POST /api/auth/bootstrap',
   'POST /api/auth/login',
   'POST /api/webhooks/ovelio/:projectId',
+  'GET /api/cron/tick', // authenticated by CRON_SECRET inside the handler
 ]);
 
 declare module 'fastify' {
@@ -54,8 +56,16 @@ export interface AuthOptions {
   secureCookies: boolean;
   /** Required in production to stop a race to claim a freshly deployed instance. */
   bootstrapToken?: string;
+  /** When true and no bootstrapToken is configured, first-owner setup is refused (fail closed). */
+  requireBootstrapToken?: boolean;
   /** Called after first-owner bootstrap (e.g. grant demo workspace access in development). */
   onBootstrap?: (userId: string) => Promise<void>;
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
 }
 
 export function httpError(statusCode: number, message: string): Error & { statusCode: number } {
@@ -145,13 +155,22 @@ export async function registerAuth(app: FastifyInstance, options: AuthOptions): 
     req.tenantCtx = ctx;
   });
 
-  app.get('/api/auth/status', async () => ({ needsBootstrap: (await countUsers(db)) === 0, bootstrapTokenRequired: Boolean(options.bootstrapToken) }));
+  const setupBlocked = Boolean(options.requireBootstrapToken && !options.bootstrapToken);
+
+  app.get('/api/auth/status', async () => ({
+    needsBootstrap: (await countUsers(db)) === 0,
+    bootstrapTokenRequired: Boolean(options.bootstrapToken),
+    setupBlocked,
+  }));
 
   const authLimit = { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } };
 
   app.post('/api/auth/bootstrap', authLimit, async (req, reply) => {
     const body = (req.body ?? {}) as { email?: string; name?: string; password?: string; workspaceName?: string; bootstrapToken?: string };
-    if (options.bootstrapToken && body.bootstrapToken !== options.bootstrapToken) {
+    if (setupBlocked) {
+      return reply.code(503).send({ error: 'Setup is locked: SIGNAL_BOOTSTRAP_TOKEN is not configured on the server', code: 'SETUP_LOCKED' });
+    }
+    if (options.bootstrapToken && !timingSafeStringEqual(String(body.bootstrapToken ?? ''), options.bootstrapToken)) {
       return reply.code(403).send({ error: 'A valid setup token is required to initialise this deployment' });
     }
     const { user } = await bootstrapFirstOwner(db, {

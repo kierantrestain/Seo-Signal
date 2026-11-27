@@ -14,6 +14,7 @@ import {
   encryptSecret,
   eq,
   experiments,
+  inArray,
   exportTenantBackup,
   jobs,
   keywords,
@@ -29,11 +30,20 @@ import {
 } from '@signal/db';
 import {
   assertSafeOutboundUrl,
-  checkProjectBudget,
   type EngineId,
   type TenantContext,
 } from '@signal/contracts';
-import { DurableJobQueue } from '@signal/jobs';
+import { BudgetExceededError, DurableJobQueue } from '@signal/jobs';
+import {
+  drainQueue,
+  estimateProbeCostCents,
+  JOB_TYPES,
+  persistAudit,
+  persistObservation,
+  resolveProviderKeys,
+  runClaimedJob,
+} from './job-runtime.js';
+import { measureExperimentOutcome } from './outcomes.js';
 import { httpError, registerAuth, requirePermission } from './auth.js';
 import {
   analyzeServerLogs,
@@ -45,6 +55,7 @@ import {
 import {
   ENGINE_CAPABILITIES,
   executeVisibilityProbe,
+  probeAvailability,
   summarizeVisibilityObservations,
 } from '@signal/ai-visibility';
 import {
@@ -79,7 +90,11 @@ export interface ApiServerOptions {
   allowedOrigins?: string[];
   secureCookies?: boolean;
   bootstrapToken?: string;
+  /** Production: refuse first-owner setup unless a bootstrap token is configured (fail closed). */
+  requireBootstrapToken?: boolean;
   onBootstrap?: (userId: string) => Promise<void>;
+  /** Shared secret for the bounded cron tick (Vercel Cron sends `Authorization: Bearer <CRON_SECRET>`). */
+  cronSecret?: string;
 }
 
 const WEBHOOK_TOLERANCE_MS = 5 * 60 * 1000;
@@ -120,8 +135,10 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     db,
     secureCookies: options.secureCookies ?? false,
     bootstrapToken: options.bootstrapToken,
+    requireBootstrapToken: options.requireBootstrapToken,
     onBootstrap: options.onBootstrap,
   });
+  const inlineWorkerId = `api-${crypto.randomUUID().slice(0, 8)}`;
 
   async function recordAudit(
     ctx: TenantContext,
@@ -378,39 +395,18 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       return reply.code(400).send({ error: err instanceof Error ? err.message : 'Unsafe URL' });
     }
 
-    const result = body.html
-      ? auditHtmlDocument({
-          url: safeUrl,
-          statusCode: 200,
-          html: body.html,
-          responseTimeMs: 120,
-          dataOrigin: 'live_observed',
-        })
-      : await crawlLiveUrl(safeUrl);
-
-    const id = `audit_${crypto.randomUUID().slice(0, 10)}`;
-    const [saved] = await db
-      .insert(pageAudits)
-      .values({
-        id,
-        tenantId: req.tenantCtx.tenantId,
-        projectId,
-        url: result.url,
-        finalUrl: result.finalUrl,
-        statusCode: result.statusCode,
-        contentHash: result.contentHash,
-        responseTimeMs: result.responseTimeMs,
-        title: result.title,
-        metaDescription: result.metaDescription,
-        canonicalUrl: result.canonicalUrl,
-        metaRobots: result.metaRobots,
-        wordCount: result.wordCount,
-        readinessScore: result.readinessScore,
-        structuredDataTypes: result.structuredDataTypes,
-        defects: result.defects as Array<Record<string, unknown>>,
-        dataOrigin: result.dataOrigin,
-      })
-      .returning();
+    // Pasted HTML is user-supplied, so it is `imported`; only a SIGNAL fetch is `live_observed`.
+    let result;
+    try {
+      result = body.html
+        ? auditHtmlDocument({ url: safeUrl, statusCode: 200, html: body.html, responseTimeMs: 0, dataOrigin: 'imported' })
+        : await crawlLiveUrl(safeUrl);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Fetch failed';
+      return reply.code(/SSRF_BLOCKED/.test(message) ? 400 : 502).send({ error: message });
+    }
+    const saved = await persistAudit(db, req.tenantCtx.tenantId, projectId, result);
+    const id = saved.id;
 
     const commerce = body.html ? auditAgentCommerceReadiness(safeUrl, body.html) : null;
     await recordAudit(req.tenantCtx, 'audit.executed', 'page_audit', id, {
@@ -452,26 +448,8 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       return reply.code(400).send({ error: 'query and engine are required' });
     }
 
-    const budget = checkProjectBudget({
-      monthlyBudgetCents: project.monthlyBudgetCents,
-      currentSpendCents: project.monthlySpendCents,
-      estimatedOperationCents: 4,
-    });
-    if (!budget.allowed) {
-      return reply.code(402).send({ error: `BUDGET_EXCEEDED: ${budget.reason}` });
-    }
-
-    const idemKey = body.idempotencyKey ?? `probe:${projectId}:${body.engine}:${body.query.toLowerCase()}:${new Date().toISOString().slice(0, 13)}`;
-    const enq = await queue.enqueue({
-      tenantId: req.tenantCtx.tenantId,
-      projectId,
-      type: 'ai_visibility_probe',
-      idempotencyKey: idemKey,
-      payload: { query: body.query, engine: body.engine },
-      estimatedCostCents: 0,
-    });
-
-    const obs = await executeVisibilityProbe({
+    if (!ENGINE_CAPABILITIES[body.engine]) return reply.code(400).send({ error: `Unknown engine ${body.engine}` });
+    const probeBase = {
       projectId,
       query: body.query,
       engine: body.engine,
@@ -481,39 +459,155 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       brandAliases: project.brandAliases,
       brandDomains: [project.primaryDomain, ...project.additionalDomains],
       competitors: project.competitors,
-      replayResponse: body.replayText ? { text: body.replayText, dataOrigin: 'live_observed' } : undefined,
-    });
+    };
 
-    const [saved] = await db
-      .insert(visibilityObservations)
-      .values({
-        id: obs.id,
+    // Manually supplied answers are stored as imported evidence: no provider call, no spend.
+    if (body.replayText) {
+      const obs = await executeVisibilityProbe({ ...probeBase, replayResponse: { text: body.replayText, dataOrigin: 'imported' } });
+      const saved = await persistObservation(db, req.tenantCtx.tenantId, projectId, obs);
+      return reply.code(201).send({ observation: saved, deduplicated: false });
+    }
+
+    // Missing data stays missing: no key or no adapter means no observation, never a simulation.
+    const availability = probeAvailability(body.engine, await resolveProviderKeys(db, masterKey, req.tenantCtx.tenantId));
+    if (!availability.available) {
+      return reply.code(409).send({ error: availability.reason, code: 'PROVIDER_UNAVAILABLE', remediation: availability.remediation });
+    }
+
+    const idemKey = body.idempotencyKey ?? `probe:${projectId}:${body.engine}:${body.query.trim().toLowerCase()}:${new Date().toISOString().slice(0, 13)}`;
+    let enq;
+    try {
+      enq = await queue.enqueue({
         tenantId: req.tenantCtx.tenantId,
         projectId,
-        query: obs.query,
-        engine: obs.engine,
-        collectionMethod: obs.collectionMethod,
-        providerVersion: obs.providerVersion,
-        market: obs.market,
-        language: obs.language,
-        dataOrigin: obs.dataOrigin,
-        rawResponseText: obs.rawResponseText,
-        mentioned: obs.brandDetection.mentioned,
-        recommended: obs.brandDetection.recommended,
-        cited: obs.citations.some((c) => c.belongsToBrand),
-        sentiment: obs.brandDetection.sentiment,
-        sentimentScore: obs.brandDetection.sentimentScore,
-        positionRank: obs.brandDetection.positionRank,
-        brandDetection: obs.brandDetection as unknown as Record<string, unknown>,
-        citations: obs.citations as unknown as Array<Record<string, unknown>>,
-        costCents: obs.costCents,
-        tokensIn: obs.tokensIn,
-        tokensOut: obs.tokensOut,
-      })
-      .returning();
+        type: 'ai_visibility_probe',
+        idempotencyKey: idemKey,
+        payload: { query: body.query, engine: body.engine },
+        estimatedCostCents: estimateProbeCostCents(body.engine),
+      });
+    } catch (err) {
+      if (err instanceof BudgetExceededError) return reply.code(402).send({ error: err.message, code: err.code });
+      throw err;
+    }
 
-    await queue.complete(enq.job.id, { observationId: obs.id }, obs.costCents);
-    return reply.code(201).send({ observation: saved, deduplicated: enq.deduplicated });
+    // A duplicate request never pays or executes twice: return the existing job / observation.
+    if (enq.deduplicated) {
+      const observationId = (enq.job.result as { observationId?: string } | null)?.observationId;
+      const [existing] = observationId
+        ? await db.select().from(visibilityObservations).where(and(eq(visibilityObservations.id, observationId), eq(visibilityObservations.tenantId, req.tenantCtx.tenantId)))
+        : [];
+      return reply.code(existing ? 200 : 202).send({ observation: existing ?? null, job: enq.job, deduplicated: true });
+    }
+
+    const claimed = await queue.claimById(enq.job.id, inlineWorkerId);
+    if (!claimed) return reply.code(202).send({ observation: null, job: enq.job, deduplicated: false });
+    const done = await runClaimedJob(db, queue, masterKey, claimed, inlineWorkerId);
+    if (done?.status !== 'completed') {
+      return reply.code(502).send({ error: done?.errorMessage ?? 'Probe failed', job: done });
+    }
+    const observationId = (done.result as { observationId: string }).observationId;
+    const [saved] = await db.select().from(visibilityObservations).where(eq(visibilityObservations.id, observationId));
+    return reply.code(201).send({ observation: saved, job: done, deduplicated: false });
+  });
+
+  // Jobs: visibility into background work, with cancellation.
+  app.get('/api/projects/:projectId/jobs', async (req, reply) => {
+    requirePermission(req, 'workspace:read');
+    const { projectId } = req.params as { projectId: string };
+    if (!(await getScopedProject(req.tenantCtx.tenantId, projectId))) return reply.code(404).send({ error: 'Project not found' });
+    return { jobs: await queue.listByProject(req.tenantCtx.tenantId, projectId) };
+  });
+
+  app.post('/api/jobs/:jobId/cancel', async (req, reply) => {
+    requirePermission(req, 'research:run');
+    const { jobId } = req.params as { jobId: string };
+    const job = await queue.cancel(req.tenantCtx.tenantId, jobId);
+    if (!job) return reply.code(404).send({ error: 'Job not found' });
+    await recordAudit(req.tenantCtx, 'job.cancelled', 'job', jobId);
+    return { job };
+  });
+
+  // Schedules: durable recurring audits and monitoring.
+  const SCHEDULE_TYPES: Record<string, (payload: Record<string, unknown>) => { payload: Record<string, unknown>; cost: number }> = {
+    site_audit: (p) => {
+      const url = assertSafeOutboundUrl(String(p.url ?? ''));
+      return { payload: { url }, cost: 0 };
+    },
+    ai_visibility_probe: (p) => {
+      const engine = String(p.engine ?? '') as EngineId;
+      const query = String(p.query ?? '').trim();
+      if (!ENGINE_CAPABILITIES[engine] || !query) throw httpError(400, 'query and a supported engine are required');
+      return { payload: { query, engine }, cost: estimateProbeCostCents(engine) };
+    },
+  };
+
+  app.get('/api/projects/:projectId/schedules', async (req, reply) => {
+    requirePermission(req, 'workspace:read');
+    const { projectId } = req.params as { projectId: string };
+    if (!(await getScopedProject(req.tenantCtx.tenantId, projectId))) return reply.code(404).send({ error: 'Project not found' });
+    return { schedules: await queue.listSchedules(req.tenantCtx.tenantId, projectId) };
+  });
+
+  app.post('/api/projects/:projectId/schedules', async (req, reply) => {
+    requirePermission(req, 'research:run');
+    const { projectId } = req.params as { projectId: string };
+    if (!(await getScopedProject(req.tenantCtx.tenantId, projectId))) return reply.code(404).send({ error: 'Project not found' });
+    const body = (req.body ?? {}) as { type?: string; payload?: Record<string, unknown>; intervalMinutes?: number };
+    const build = SCHEDULE_TYPES[String(body.type)];
+    if (!build) return reply.code(400).send({ error: `type must be one of ${Object.keys(SCHEDULE_TYPES).join(', ')}` });
+    let spec;
+    try {
+      spec = build(body.payload ?? {});
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : 'Invalid payload' });
+    }
+    const intervalMinutes = Number(body.intervalMinutes ?? 1440);
+    if (!Number.isInteger(intervalMinutes) || intervalMinutes < 15) return reply.code(400).send({ error: 'intervalMinutes must be an integer >= 15' });
+    const schedule = await queue.createSchedule({
+      tenantId: req.tenantCtx.tenantId,
+      projectId,
+      type: String(body.type),
+      payload: spec.payload,
+      intervalMinutes,
+      estimatedCostCents: spec.cost,
+      createdBy: req.tenantCtx.userId,
+    });
+    await recordAudit(req.tenantCtx, 'schedule.created', 'schedule', schedule.id, { type: schedule.type, intervalMinutes });
+    return reply.code(201).send({ schedule });
+  });
+
+  app.patch('/api/schedules/:scheduleId', async (req, reply) => {
+    requirePermission(req, 'research:run');
+    const { scheduleId } = req.params as { scheduleId: string };
+    const body = (req.body ?? {}) as { enabled?: boolean };
+    if (typeof body.enabled !== 'boolean') return reply.code(400).send({ error: 'enabled (boolean) is required' });
+    const schedule = await queue.setScheduleEnabled(req.tenantCtx.tenantId, scheduleId, body.enabled);
+    return schedule ? { schedule } : reply.code(404).send({ error: 'Schedule not found' });
+  });
+
+  app.delete('/api/schedules/:scheduleId', async (req, reply) => {
+    requirePermission(req, 'research:run');
+    const { scheduleId } = req.params as { scheduleId: string };
+    return (await queue.deleteSchedule(req.tenantCtx.tenantId, scheduleId)) ? { deleted: true } : reply.code(404).send({ error: 'Schedule not found' });
+  });
+
+  // Bounded background tick for serverless hosts (Vercel Cron). Not a permanent worker:
+  // it enqueues due schedules and drains jobs for at most SIGNAL_CRON_BUDGET_MS.
+  app.get('/api/cron/tick', async (req, reply) => {
+    if (!options.cronSecret) return reply.code(503).send({ error: 'CRON_SECRET is not configured' });
+    const provided = Buffer.from(String(req.headers.authorization ?? ''));
+    const expected = Buffer.from(`Bearer ${options.cronSecret}`);
+    if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
+      return reply.code(401).send({ error: 'Unauthorized' });
+    }
+    const summary = await drainQueue({
+      db,
+      masterKey,
+      workerId: `cron-${crypto.randomUUID().slice(0, 8)}`,
+      deadlineMs: Number(process.env.SIGNAL_CRON_BUDGET_MS ?? 20_000),
+      maxJobs: 20,
+    });
+    return { ok: true, ...summary, jobTypes: JOB_TYPES };
   });
 
   // 7. Proprietary SIGNAL 10-Stage Optimisation Loop (Observe -> Diagnose -> Select -> Generate -> Simulate -> Validate -> Approve)
@@ -801,49 +895,85 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     return { approval: updated, publishResult };
   });
 
-  // Record verified live outcome into Strategy Memory (Stage 10: Learn)
+  // Stage 9: Measure. Computed by SIGNAL from its own live observations; callers cannot supply a lift.
+  async function measureExperimentById(tenantId: string, experimentId: string) {
+    const [exp] = await db.select().from(experiments).where(and(eq(experiments.id, experimentId), eq(experiments.tenantId, tenantId)));
+    if (!exp) return null;
+    const queries = [...exp.treatmentQueries, ...exp.controlQueries];
+    const rows = queries.length
+      ? await db
+          .select({ query: visibilityObservations.query, cited: visibilityObservations.cited, observedAt: visibilityObservations.observedAt, costCents: visibilityObservations.costCents })
+          .from(visibilityObservations)
+          .where(
+            and(
+              eq(visibilityObservations.tenantId, tenantId),
+              eq(visibilityObservations.projectId, exp.projectId),
+              eq(visibilityObservations.dataOrigin, 'live_observed'),
+              eq(visibilityObservations.engine, exp.targetEngine),
+              inArray(visibilityObservations.query, queries),
+            ),
+          )
+      : [];
+    const measurement = measureExperimentOutcome({
+      interventionAt: exp.createdAt,
+      treatmentQueries: exp.treatmentQueries,
+      controlQueries: exp.controlQueries,
+      observations: rows.map((r) => ({ ...r, observedAt: new Date(r.observedAt) })),
+    });
+    return { exp, measurement };
+  }
+
+  app.post('/api/experiments/:experimentId/measure', async (req, reply) => {
+    requirePermission(req, 'research:run');
+    const { experimentId } = req.params as { experimentId: string };
+    const measured = await measureExperimentById(req.tenantCtx.tenantId, experimentId);
+    if (!measured) return reply.code(404).send({ error: 'Experiment not found' });
+    const { exp, measurement } = measured;
+    if (measurement.status !== 'insufficient_sample' && exp.status !== 'learned') {
+      await db
+        .update(experiments)
+        .set({ status: 'measured', baselineMetric: measurement.treatmentBefore.rate, observedLiveMetric: measurement.treatmentAfter.rate, dataOrigin: 'live_observed' })
+        .where(eq(experiments.id, exp.id));
+    }
+    return { experimentId, measurement };
+  });
+
+  // Stage 10: Learn. Only from a measured experiment linked to this strategy, and only once.
   app.post('/api/strategies/:strategyId/learn', async (req, reply) => {
     requirePermission(req, 'content:approve');
     const { strategyId } = req.params as { strategyId: string };
-    const body = req.body as { verifiedLiveLift: number; actualCostCents: number; succeeded: boolean };
-
+    const body = (req.body ?? {}) as { experimentId?: string };
+    if (!body.experimentId) {
+      return reply.code(400).send({ error: 'experimentId is required. Outcomes are measured by SIGNAL; lift values are not accepted.' });
+    }
     const [row] = await db
       .select()
       .from(strategyMemory)
       .where(and(eq(strategyMemory.id, strategyId), eq(strategyMemory.tenantId, req.tenantCtx.tenantId)));
     if (!row) return reply.code(404).send({ error: 'Strategy not found' });
+    const measured = await measureExperimentById(req.tenantCtx.tenantId, body.experimentId);
+    if (!measured) return reply.code(404).send({ error: 'Experiment not found' });
+    const { exp, measurement } = measured;
+    if (exp.strategyKey !== row.strategyKey) return reply.code(409).send({ error: 'Experiment did not test this strategy' });
+    if (exp.status === 'learned') return reply.code(409).send({ error: 'This outcome has already been learned' });
+    if (measurement.status === 'insufficient_sample') {
+      return reply.code(409).send({ error: 'Not enough live observations before and after the change to learn from', measurement });
+    }
 
     const next = learnFromVerifiedOutcome(
-      {
-        ...row,
-        status: row.status as StrategyRecord['status'],
-        expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null,
-      },
-      body,
+      { ...row, status: row.status as StrategyRecord['status'], expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null },
+      { verifiedLiveLift: measurement.netLift, actualCostCents: measurement.observationCostCents, succeeded: measurement.succeeded },
     );
-
     const [updated] = await db
       .update(strategyMemory)
-      .set({
-        version: next.version,
-        successes: next.successes,
-        failures: next.failures,
-        avgLift: next.avgLift,
-        avgCostCents: next.avgCostCents,
-        confidence: next.confidence,
-        updatedAt: new Date(),
-      })
+      .set({ version: next.version, successes: next.successes, failures: next.failures, avgLift: next.avgLift, avgCostCents: next.avgCostCents, confidence: next.confidence, updatedAt: new Date() })
       .where(eq(strategyMemory.id, strategyId))
       .returning();
-
-    await recordAudit(req.tenantCtx, 'strategy.learned', 'strategy_memory', strategyId, {
-      version: next.version,
-      verifiedLiveLift: body.verifiedLiveLift,
-    });
-    return { strategy: updated };
+    await db.update(experiments).set({ status: 'learned' }).where(eq(experiments.id, exp.id));
+    await recordAudit(req.tenantCtx, 'strategy.learned', 'strategy_memory', strategyId, { experimentId: exp.id, netLift: measurement.netLift, status: measurement.status });
+    return { strategy: updated, measurement };
   });
 
-  // Opt-in Benchmarking Network endpoint
   app.get('/api/benchmarks/network', async (req) => {
     requirePermission(req, 'workspace:read');
     const allProjects = await db.select().from(projects);

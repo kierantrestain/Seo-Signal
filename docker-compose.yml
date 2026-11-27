@@ -34,6 +34,20 @@ services:
     ports:
       - "127.0.0.1:4000:4000" # put a TLS reverse proxy in front for remote access
 
+  # Persistent worker: schedules, crawling and monitoring. Scale with `--scale worker=N`.
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://signal:${POSTGRES_PASSWORD}@postgres:5432/signal
+      SIGNAL_MASTER_KEY: ${SIGNAL_MASTER_KEY:?Set SIGNAL_MASTER_KEY}
+    command: ["node", "apps/api/dist/worker.mjs"]
+
   web:
     image: node:22-slim
     working_dir: /app

@@ -5,9 +5,10 @@ import { z } from 'zod';
  * so users and agents never confuse demo seeds or simulated forecasts with live observations.
  */
 export const DataOriginSchema = z.enum([
-  'live_observed',
-  'simulated',
-  'demo_seed',
+  'live_observed', // collected by SIGNAL from a live source
+  'imported', // supplied by a user or file; not independently observed by SIGNAL
+  'simulated', // modelled, never an observation
+  'demo_seed', // fictional demonstration fixture
 ]);
 export type DataOrigin = z.infer<typeof DataOriginSchema>;
 
@@ -140,7 +141,7 @@ export const VisibilityObservationSchema = z.object({
   projectId: z.string(),
   query: z.string(),
   engine: EngineIdSchema,
-  collectionMethod: z.enum(['api_grounded', 'consumer_provider', 'serp_snapshot', 'simulation']),
+  collectionMethod: z.enum(['api_grounded', 'consumer_provider', 'serp_snapshot', 'manual_import', 'simulation']),
   providerVersion: z.string(),
   market: z.string(),
   language: z.string(),

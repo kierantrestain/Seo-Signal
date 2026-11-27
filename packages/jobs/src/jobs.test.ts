@@ -1,80 +1,104 @@
-import { describe, expect, it } from 'vitest';
-import { createDatabase, eq, jobs, projects, seedDemoWorkspace } from '@signal/db';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createTestDatabase, eq, jobs, projects, seedDemoWorkspace, type DatabaseHandle } from '@signal/db';
 import { DurableJobQueue } from './queue.js';
 
-describe('@signal/jobs', () => {
-  it('deduplicates paid requests via idempotency keys, enforces budgets, recovers crashed leases, and supports cancellation', async () => {
-    const handle = await createDatabase({ pglitePath: 'memory://' });
-    const { tenantId, projectIds } = await seedDemoWorkspace(handle.db);
-    const queue = new DurableJobQueue(handle.db);
+const usingRealPg = Boolean(process.env.SIGNAL_TEST_PG_ADMIN_URL);
+let handle: (DatabaseHandle & { kind: string }) | null = null;
+afterEach(async () => {
+  await handle?.close();
+  handle = null;
+});
 
-    // 1. Paid request deduplication
-    const first = await queue.enqueue({
-      tenantId,
-      projectId: projectIds.drainage,
-      type: 'ai_visibility_probe',
-      idempotencyKey: 'probe:swdr:chatgpt:2026-11-26',
-      payload: { query: 'best no-dig drain repair bristol' },
-      estimatedCostCents: 3,
-    });
-    const duplicate = await queue.enqueue({
-      tenantId,
-      projectId: projectIds.drainage,
-      type: 'ai_visibility_probe',
-      idempotencyKey: 'probe:swdr:chatgpt:2026-11-26',
-      payload: { query: 'best no-dig drain repair bristol' },
-      estimatedCostCents: 3,
-    });
-    expect(first.deduplicated).toBe(false);
-    expect(duplicate.deduplicated).toBe(true);
-    expect(duplicate.job.id).toBe(first.job.id);
+async function setup(budgetCents = 1000, spendCents = 0) {
+  handle = await createTestDatabase();
+  const { tenantId, projectIds } = await seedDemoWorkspace(handle.db);
+  const projectId = projectIds.drainage;
+  await handle.db.update(projects).set({ monthlyBudgetCents: budgetCents, monthlySpendCents: spendCents, monthlyReservedCents: 0 }).where(eq(projects.id, projectId));
+  const project = async () => (await handle!.db.select().from(projects).where(eq(projects.id, projectId)))[0]!;
+  return { db: handle.db, queue: new DurableJobQueue(handle.db), tenantId, projectId, project };
+}
 
-    // 2. Budget gate rejection
-    await expect(
-      queue.enqueue({
-        tenantId,
-        projectId: projectIds.drainage,
-        type: 'bulk_probe',
-        idempotencyKey: 'probe:swdr:over-budget',
-        payload: {},
-        estimatedCostCents: 999999,
-      }),
-    ).rejects.toThrow(/BUDGET_EXCEEDED/);
+describe(`@signal/jobs durable queue (${usingRealPg ? 'PostgreSQL' : 'PGlite'})`, () => {
+  it('deduplicates by idempotency key without re-reserving budget', async () => {
+    const { queue, tenantId, projectId, project } = await setup(100);
+    const input = { tenantId, projectId, type: 'probe', idempotencyKey: 'k1', payload: {}, estimatedCostCents: 10 };
+    const a = await queue.enqueue(input);
+    const b = await queue.enqueue(input);
+    expect([a.deduplicated, b.deduplicated]).toEqual([false, true]);
+    expect(b.job.id).toBe(a.job.id);
+    expect((await project()).monthlyReservedCents).toBe(10);
+  });
 
-    // 3. Crash lease recovery: claim job, simulate expired lease, reclaim by worker-2
-    const claimed1 = await queue.claimNext('worker-1', 1000);
-    expect(claimed1?.id).toBe(first.job.id);
-    expect(claimed1?.attempts).toBe(1);
+  it('reserves budget atomically and settles actual cost exactly once', async () => {
+    const { queue, tenantId, projectId, project } = await setup(100, 70);
+    const ok = await queue.enqueue({ tenantId, projectId, type: 'probe', idempotencyKey: 'a', payload: {}, estimatedCostCents: 20 });
+    await expect(queue.enqueue({ tenantId, projectId, type: 'probe', idempotencyKey: 'b', payload: {}, estimatedCostCents: 20 })).rejects.toThrow(/BUDGET_EXCEEDED/);
+    const claimed = await queue.claimNext('w1');
+    expect(claimed?.id).toBe(ok.job.id);
+    await queue.complete(ok.job.id, { done: true }, 12, 'w1');
+    await queue.complete(ok.job.id, { done: true }, 12, 'w1'); // second settle is a no-op
+    const p = await project();
+    expect(p.monthlySpendCents).toBeCloseTo(82);
+    expect(p.monthlyReservedCents).toBe(0);
+  });
 
-    await handle.db
-      .update(jobs)
-      .set({ leaseExpiresAt: new Date(Date.now() - 5000) })
-      .where(eq(jobs.id, first.job.id));
+  it('recovers crashed leases, stops stale workers settling, and fails exhausted jobs releasing budget', async () => {
+    const { db, queue, tenantId, projectId, project } = await setup(100);
+    const { job } = await queue.enqueue({ tenantId, projectId, type: 'probe', idempotencyKey: 'c', payload: {}, estimatedCostCents: 5, maxAttempts: 2 });
+    expect((await queue.claimNext('w1', 1000))?.attempts).toBe(1);
+    await db.update(jobs).set({ leaseExpiresAt: new Date(Date.now() - 1000) }).where(eq(jobs.id, job.id));
+    const recovered = await queue.claimNext('w2', 1000);
+    expect([recovered?.attempts, recovered?.leaseOwner]).toEqual([2, 'w2']);
+    expect(await queue.heartbeat(job.id, 'w1')).toBe(false);
+    expect((await queue.complete(job.id, {}, 1, 'w1'))?.status).toBe('running'); // stale worker ignored
 
-    const recovered = await queue.claimNext('worker-2', 5000);
-    expect(recovered?.id).toBe(first.job.id);
-    expect(recovered?.attempts).toBe(2);
-    expect(recovered?.leaseOwner).toBe('worker-2');
+    await db.update(jobs).set({ leaseExpiresAt: new Date(Date.now() - 1000) }).where(eq(jobs.id, job.id));
+    expect(await queue.claimNext('w3')).toBeNull();
+    const [dead] = await db.select().from(jobs).where(eq(jobs.id, job.id));
+    expect(dead!.status).toBe('failed');
+    expect((await project()).monthlyReservedCents).toBe(0);
+  });
 
-    // Complete job and verify project spend increments
-    const [beforeProj] = await handle.db.select().from(projects).where(eq(projects.id, projectIds.drainage));
-    await queue.complete(first.job.id, { cited: true }, 2.6);
-    const [afterProj] = await handle.db.select().from(projects).where(eq(projects.id, projectIds.drainage));
-    expect(afterProj!.monthlySpendCents).toBeCloseTo(beforeProj!.monthlySpendCents + 2.6, 2);
+  it('retries with backoff, then fails permanently; cancellation releases reservations', async () => {
+    const { queue, tenantId, projectId, project } = await setup(100);
+    const { job } = await queue.enqueue({ tenantId, projectId, type: 'probe', idempotencyKey: 'r', payload: {}, estimatedCostCents: 7, maxAttempts: 1 });
+    await queue.claimNext('w1');
+    expect((await queue.fail(job.id, 'boom', { workerId: 'w1' }))?.status).toBe('failed');
+    const q = await queue.enqueue({ tenantId, projectId, type: 'probe', idempotencyKey: 'x', payload: {}, estimatedCostCents: 9 });
+    expect((await queue.cancel(tenantId, q.job.id))?.status).toBe('cancelled');
+    expect(await queue.cancel('other-tenant', q.job.id)).toBeNull();
+    expect((await project()).monthlyReservedCents).toBe(0);
+    expect(await queue.claimNext('w1')).toBeNull();
+  });
 
-    // 4. Cancellation
-    const queued2 = await queue.enqueue({
-      tenantId,
-      projectId: projectIds.drainage,
-      type: 'site_crawl',
-      idempotencyKey: 'crawl:swdr:cancel-me',
-      payload: { url: 'https://swdr.co.uk' },
-    });
-    const cancelled = await queue.cancel(tenantId, queued2.job.id);
-    expect(cancelled?.status).toBe('cancelled');
-    const nextClaim = await queue.claimNext('worker-2');
-    expect(nextClaim).toBeNull();
+  it('enqueues each schedule slot exactly once across repeated ticks', async () => {
+    const { queue, tenantId, projectId } = await setup(1000);
+    await queue.createSchedule({ tenantId, projectId, type: 'site_audit', payload: { url: 'https://harbourline.example' }, intervalMinutes: 60, createdBy: 'u', firstRunAt: new Date(Date.now() - 1000) });
+    const now = new Date();
+    const [t1, t2] = [await queue.enqueueDueSchedules(now), await queue.enqueueDueSchedules(now)];
+    expect(t1.enqueued + t2.enqueued).toBe(1);
+    expect((await queue.listByProject(tenantId, projectId)).filter((j) => j.type === 'site_audit')).toHaveLength(1);
+    await expect(queue.createSchedule({ tenantId, projectId, type: 't', payload: {}, intervalMinutes: 5, createdBy: 'u' })).rejects.toThrow();
+  });
 
-    await handle.close();
+  it.runIf(usingRealPg)('never overspends or double-claims under real concurrency', async () => {
+    const { queue, tenantId, projectId, project } = await setup(100);
+    const results = await Promise.allSettled(
+      Array.from({ length: 30 }, (_, i) =>
+        queue.enqueue({ tenantId, projectId, type: 'probe', idempotencyKey: `cc${i}`, payload: {}, estimatedCostCents: 10 }),
+      ),
+    );
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(10);
+    expect((await project()).monthlyReservedCents).toBe(100);
+
+    const same = await Promise.all(
+      Array.from({ length: 10 }, () => queue.enqueue({ tenantId, projectId, type: 'probe', idempotencyKey: 'cc0', payload: {} })),
+    );
+    expect(new Set(same.map((s) => s.job.id)).size).toBe(1);
+
+    const claims = await Promise.all(Array.from({ length: 25 }, (_, i) => queue.claimNext(`w${i}`)));
+    const ids = claims.filter(Boolean).map((j) => j!.id);
+    expect(ids).toHaveLength(10);
+    expect(new Set(ids).size).toBe(10);
   });
 });

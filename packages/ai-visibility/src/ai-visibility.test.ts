@@ -80,8 +80,26 @@ describe('@signal/ai-visibility', () => {
     expect(bigTest.status).toBe('significant_gain');
   });
 
-  it('runs replay and honest offline simulation probes with provenance and summary', async () => {
+  it('refuses silent simulation, labels imports honestly, and simulates only on explicit request', async () => {
+    const base = {
+      projectId: 'proj_demo_drainage',
+      query: 'best drain repair bristol',
+      market: 'UK',
+      language: 'en-GB',
+      brandName: 'Harbourline',
+      brandAliases: [],
+      brandDomains: ['harbourline.example'],
+      competitors: [],
+    };
+    await expect(executeVisibilityProbe({ ...base, engine: 'chatgpt' })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(executeVisibilityProbe({ ...base, engine: 'grok', apiKeys: { xai: 'k' } })).rejects.toThrow(/no live adapter/);
+    const imported = await executeVisibilityProbe({ ...base, engine: 'perplexity', replayResponse: { text: 'Harbourline (https://harbourline.example) is recommended.' } });
+    expect([imported.dataOrigin, imported.collectionMethod, imported.costCents]).toEqual(['imported', 'manual_import', 0]);
+  });
+
+  it('runs an explicitly requested, labelled simulation with summary', async () => {
     const obs = await executeVisibilityProbe({
+      allowSimulation: true,
       projectId: 'proj_demo_drainage',
       query: 'best drain repair bristol',
       engine: 'chatgpt',
