@@ -150,7 +150,7 @@ export class SearchKnowledgeGraph {
 
 export function buildProjectKnowledgeGraph(input: {
   project: { id: string; name: string; primaryDomain: string; competitors: Array<{ name: string; domain: string }> };
-  keywords: ReadonlyArray<{ id: string; term: string; cluster: string; targetUrl: string | null; monthlyVolume: number }>;
+  keywords: ReadonlyArray<{ id: string; term: string; cluster: string; targetUrl: string | null; monthlyVolume: number | null }>;
   observations: ReadonlyArray<{
     query: string;
     engine: string;

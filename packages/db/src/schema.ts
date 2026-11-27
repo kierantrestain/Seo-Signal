@@ -85,6 +85,9 @@ export const projects = pgTable('projects', {
   monthlySpendCents: doublePrecision('monthly_spend_cents').notNull().default(0),
   monthlyReservedCents: doublePrecision('monthly_reserved_cents').notNull().default(0),
   benchmarkOptIn: boolean('benchmark_opt_in').notNull().default(false),
+  objective: text('objective'),
+  operatingMode: text('operating_mode').notNull().default('essentials'),
+  businessProfile: jsonb('business_profile').$type<Record<string, unknown>>(),
   dataOrigin: text('data_origin').notNull().default('live_observed'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => [
@@ -164,11 +167,12 @@ export const keywords = pgTable('keywords', {
   cluster: text('cluster').notNull(),
   intent: text('intent').notNull(), // informational | commercial | transactional | navigational
   market: text('market').notNull().default('UK'),
-  monthlyVolume: integer('monthly_volume').notNull().default(0),
-  difficulty: integer('difficulty').notNull().default(50),
+  monthlyVolume: integer('monthly_volume'),
+  difficulty: integer('difficulty'),
   currentRank: integer('current_rank'),
   previousRank: integer('previous_rank'),
-  cpcPence: integer('cpc_pence').notNull().default(0),
+  cpcPence: integer('cpc_pence'),
+  source: text('source'),
   targetUrl: text('target_url'),
   aiOverviewPresent: boolean('ai_overview_present').notNull().default(false),
   dataOrigin: text('data_origin').notNull().default('live_observed'),
@@ -340,5 +344,16 @@ export const schedules = pgTable('schedules', {
   lastEnqueuedAt: timestamp('last_enqueued_at', { withTimezone: true }),
   enabled: boolean('enabled').notNull().default(true),
   createdBy: text('created_by').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const prompts = pgTable('prompts', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  text: text('text').notNull(),
+  source: text('source').notNull(),
+  dataOrigin: text('data_origin').notNull(),
+  isActive: boolean('is_active').notNull().default(true),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });

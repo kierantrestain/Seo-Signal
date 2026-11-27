@@ -41,8 +41,8 @@ export interface OverviewResponse {
   keywordClusters: Array<{
     cluster: string;
     keywordCount: number;
-    totalMonthlyVolume: number;
-    avgDifficulty: number;
+    totalMonthlyVolume: number | null;
+    avgDifficulty: number | null;
     avgRank: number | null;
     aiOverviewRate: number;
     terms: string[];
@@ -53,11 +53,11 @@ export interface OverviewResponse {
     cluster: string;
     intent: string;
     market: string;
-    monthlyVolume: number;
+    monthlyVolume: number | null;
     difficulty: number;
     currentRank: number | null;
     previousRank: number | null;
-    cpcPence: number;
+    cpcPence: number | null;
     targetUrl: string | null;
     aiOverviewPresent: boolean;
     dataOrigin: string;
@@ -284,13 +284,50 @@ export const authApi = {
   logout: () => apiFetch<{ signedOut: boolean }>('/api/auth/logout', { method: 'POST' }),
 };
 
+export interface DiscoveryEvidence { url: string; source: string; snippet: string }
+export interface DiscoveryFinding<T = string> { value: T; confidence: 'high' | 'medium' | 'low'; evidence: DiscoveryEvidence[] }
+export interface SiteDiscovery {
+  finalUrl: string;
+  reachable: boolean;
+  identity: { name: DiscoveryFinding | null; description: DiscoveryFinding | null };
+  businessTypes: DiscoveryFinding[];
+  offerings: DiscoveryFinding[];
+  pricing: { pageUrl: string | null; offers: DiscoveryFinding<{ name: string | null; price: string; currency: string | null }>[] };
+  audiences: DiscoveryFinding[];
+  buyerQuestions: DiscoveryFinding[];
+  language: { declared: string | null; alternates: string[] };
+  structure: { pageCount: number | null; sections: Array<{ path: string; count: number }>; samplePages: string[] };
+  robots: { fetched: boolean; blockedAiCrawlers: string[]; disallowAll: boolean };
+  competitorCandidates: DiscoveryFinding[];
+  seedKeywords: Array<{ term: string; source: string }>;
+  seedPrompts: Array<{ text: string; source: string }>;
+  gaps: string[];
+}
+export interface OnboardingPayload {
+  url: string; name: string; market: string; language: string; objective: string;
+  mode: 'essentials' | 'professional' | 'autonomous'; monthlyBudgetCents: number;
+  description: string; offerings: string[]; audiences: string[];
+  competitors: Array<{ name: string; domain: string }>; keywords: string[]; prompts: string[]; pages: string[];
+}
+export interface OnboardingResult {
+  project: ProjectRecord;
+  portfolio: { keywords: number; prompts: number };
+  schedules: number;
+  monitoring: { status: 'scheduled' | 'not_in_plan' | 'needs_provider_key'; engines: string[]; prompts: number };
+  initialAudit: { pages: number; completed: number; queued: number };
+}
+
 export const signalApi = {
+  discoverSite: (url: string, language: string) =>
+    apiFetch<{ discovery: SiteDiscovery }>('/api/onboarding/discover', { method: 'POST', body: JSON.stringify({ url, language }) }),
+  completeOnboarding: (payload: OnboardingPayload) =>
+    apiFetch<OnboardingResult>('/api/onboarding/complete', { method: 'POST', body: JSON.stringify(payload) }),
   getTenant: () => apiFetch<{ tenant: { id: string; name: string; slug: string; licenseTier: string; licenseKeyMasked: string; whiteLabelBrand?: { brandName?: string; reportFooter?: string } } }>('/api/tenant'),
   listProjects: () => apiFetch<{ projects: ProjectRecord[] }>('/api/projects'),
   createProject: (payload: { name: string; primaryDomain: string; market: string; monthlyBudgetCents: number; benchmarkOptIn: boolean }) =>
     apiFetch<{ project: ProjectRecord }>('/api/projects', { method: 'POST', body: JSON.stringify(payload) }),
   getOverview: (projectId: string) => apiFetch<OverviewResponse>(`/api/projects/${projectId}/overview`),
-  addKeyword: (projectId: string, payload: { term: string; cluster: string; monthlyVolume: number; difficulty: number; currentRank: number | null }) =>
+  addKeyword: (projectId: string, payload: { term: string; cluster: string; monthlyVolume?: number; currentRank: number | null }) =>
     apiFetch(`/api/projects/${projectId}/keywords`, { method: 'POST', body: JSON.stringify(payload) }),
   runAudit: (projectId: string, payload: { url: string; html?: string }) =>
     apiFetch<{ audit: OverviewResponse['audits'][number]; agentCommerce: { score: number; checks: Array<{ code: string; label: string; passed: boolean; evidence: string; recommendation: string }> } | null }>(

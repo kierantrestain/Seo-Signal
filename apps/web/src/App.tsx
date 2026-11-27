@@ -33,6 +33,7 @@ import {
 } from 'lucide-react';
 import { setActiveTenant, signalApi, type OverviewResponse, type ProjectRecord } from './api.js';
 import type { SessionContextValue } from './AuthGate.js';
+import { OnboardingView } from './views/OnboardingView.js';
 import {
   AiVisibilityView,
   CommandCentreView,
@@ -62,7 +63,8 @@ type ModuleId =
   | 'brand'
   | 'commerce'
   | 'revenue'
-  | 'agency';
+  | 'agency'
+  | 'onboarding';
 
 const MODULE_META: Record<ModuleId, { title: string; subtitle: string }> = {
   command: { title: 'Command centre', subtitle: 'Performance, opportunities, approvals, and spend at a glance' },
@@ -77,6 +79,7 @@ const MODULE_META: Record<ModuleId, { title: string; subtitle: string }> = {
   brand: { title: 'Brand intelligence', subtitle: 'Entity aliases, sentiment polarity, and recommendation ranking' },
   commerce: { title: 'Agent commerce', subtitle: 'Offer schema, machine-readable pricing, quotation flows, and WebMCP/UCP hooks' },
   revenue: { title: 'Revenue intelligence', subtitle: 'OVELIO CRM attribution across AI search and organic channels' },
+  onboarding: { title: 'Add a website', subtitle: 'Evidence-backed discovery, confirmed by you' },
   agency: { title: 'Agency workspace', subtitle: 'Client onboarding, encrypted BYOK vault, perpetual licensing, and backups' },
 };
 
@@ -303,6 +306,14 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
                 Loading SIGNAL workspace telemetry...
               </Text>
             </Card>
+          ) : activeModule === 'onboarding' ? (
+            <OnboardingView
+              onCancel={projects.length ? () => setActiveModule('command') : undefined}
+              onCreated={(id) => {
+                setActiveModule('command');
+                void loadAll(id);
+              }}
+            />
           ) : !overview && activeModule === 'agency' ? (
                 <AgencyWorkspaceView
                   projects={projects}
@@ -314,8 +325,8 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
             error ? null : (
               <EmptyState
                 title="No projects yet"
-                description="Add a client website to start auditing, researching keywords and tracking AI visibility."
-                actions={<Button label="Add a project" variant="primary" onClick={() => setActiveModule('agency')} />}
+                description="Enter a website address. SIGNAL reads the site, shows what it found, and starts auditing once you confirm."
+                actions={<Button label="Add a website" variant="primary" onClick={() => setActiveModule('onboarding')} />}
               />
             )
           ) : (

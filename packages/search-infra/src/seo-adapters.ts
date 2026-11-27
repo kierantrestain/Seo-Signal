@@ -23,8 +23,11 @@ export function classifyKeywordIntent(term: string, brandAliases: readonly strin
 export interface KeywordClusterSummary {
   cluster: string;
   keywordCount: number;
-  totalMonthlyVolume: number;
-  avgDifficulty: number;
+  /** Sum over keywords with known volume; null when none is known. */
+  totalMonthlyVolume: number | null;
+  avgDifficulty: number | null;
+  /** Keywords whose volume is known (from a provider or import). */
+  measuredCount: number;
   avgRank: number | null;
   aiOverviewRate: number;
   terms: string[];
@@ -34,8 +37,8 @@ export function clusterKeywordsDeterministically(
   items: ReadonlyArray<{
     term: string;
     cluster?: string;
-    monthlyVolume: number;
-    difficulty: number;
+    monthlyVolume: number | null;
+    difficulty: number | null;
     currentRank: number | null;
     aiOverviewPresent: boolean;
   }>,
@@ -62,12 +65,16 @@ export function clusterKeywordsDeterministically(
       return {
         cluster,
         keywordCount: list.length,
-        totalMonthlyVolume: list.reduce((s, x) => s + x.monthlyVolume, 0),
-        avgDifficulty: Math.round(list.reduce((s, x) => s + x.difficulty, 0) / Math.max(1, list.length)),
+        totalMonthlyVolume: list.some((x) => x.monthlyVolume != null) ? list.reduce((s, x) => s + (x.monthlyVolume ?? 0), 0) : null,
+        avgDifficulty: (() => {
+          const known = list.filter((x) => x.difficulty != null).map((x) => x.difficulty as number);
+          return known.length ? Math.round(known.reduce((s, d) => s + d, 0) / known.length) : null;
+        })(),
+        measuredCount: list.filter((x) => x.monthlyVolume != null).length,
         avgRank: ranked.length > 0 ? Math.round((ranked.reduce((s, r) => s + r, 0) / ranked.length) * 10) / 10 : null,
         aiOverviewRate: Math.round((list.filter((x) => x.aiOverviewPresent).length / Math.max(1, list.length)) * 100),
         terms: list.map((x) => x.term),
       };
     })
-    .sort((a, b) => b.totalMonthlyVolume - a.totalMonthlyVolume);
+    .sort((a, b) => (b.totalMonthlyVolume ?? -1) - (a.totalMonthlyVolume ?? -1));
 }

@@ -363,9 +363,39 @@ CREATE INDEX IF NOT EXISTS memberships_user_idx ON memberships(user_id);
 CREATE INDEX IF NOT EXISTS sessions_expires_idx ON sessions(expires_at);
 `;
 
+const ONBOARDING_SQL = `
+-- Unknown metrics stay unknown (NULL) instead of fabricated defaults.
+ALTER TABLE keywords ALTER COLUMN monthly_volume DROP NOT NULL;
+ALTER TABLE keywords ALTER COLUMN monthly_volume DROP DEFAULT;
+ALTER TABLE keywords ALTER COLUMN difficulty DROP NOT NULL;
+ALTER TABLE keywords ALTER COLUMN difficulty DROP DEFAULT;
+ALTER TABLE keywords ALTER COLUMN cpc_pence DROP NOT NULL;
+ALTER TABLE keywords ALTER COLUMN cpc_pence DROP DEFAULT;
+ALTER TABLE keywords ADD COLUMN IF NOT EXISTS source TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS keywords_project_term_uidx ON keywords(tenant_id, project_id, lower(term));
+
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS objective TEXT;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS operating_mode TEXT NOT NULL DEFAULT 'essentials';
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS business_profile JSONB;
+
+-- Prompt portfolio: buyer questions monitored across AI engines.
+CREATE TABLE IF NOT EXISTS prompts (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  text TEXT NOT NULL,
+  source TEXT NOT NULL,
+  data_origin TEXT NOT NULL,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS prompts_project_text_uidx ON prompts(tenant_id, project_id, lower(text));
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { id: '0001_baseline', sql: BASELINE_SQL },
   { id: '0002_budget_reservations_schedules_indexes', sql: BUDGETS_SCHEDULES_SQL },
+  { id: '0003_onboarding_profile_prompts_nullable_metrics', sql: ONBOARDING_SQL },
 ];
 
 export const MIGRATION_LOCK_KEY = 7_420_118_003;

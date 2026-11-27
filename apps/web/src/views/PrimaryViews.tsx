@@ -39,13 +39,21 @@ export function CommandCentreView({
       <Grid columns={{ minWidth: 210, max: 4 }} gap={3}>
         <StatMetric
           label="AI citation rate"
-          value={`${kpis.citationRatePct}%`}
-          comparison={`95% CI ${Math.round(kpis.citationCI.low * 100)}–${Math.round(kpis.citationCI.high * 100)}% (n=${kpis.citationCI.trials})`}
+          value={kpis.citationCI.trials ? `${kpis.citationRatePct}%` : '—'}
+          comparison={
+            kpis.citationCI.trials
+              ? `95% CI ${Math.round(kpis.citationCI.low * 100)}–${Math.round(kpis.citationCI.high * 100)}% (n=${kpis.citationCI.trials})`
+              : 'Not measured yet: connect an AI engine key or import answers'
+          }
         />
         <StatMetric
           label="Technical readiness"
-          value={`${kpis.avgReadinessScore}/100`}
-          comparison={`${data.audits.length} audited URLs · ${kpis.openOpportunities} open opportunities`}
+          value={data.audits.length ? `${kpis.avgReadinessScore}/100` : '—'}
+          comparison={
+            data.audits.length
+              ? `${data.audits.length} audited URLs · ${kpis.openOpportunities} open opportunities`
+              : 'Audit pending: results appear when the first crawl completes'
+          }
         />
         <StatMetric
           label="Attributed revenue"
@@ -159,7 +167,7 @@ export function SeoIntelligenceView({
   const [intentFilter, setIntentFilter] = useState('all');
   const [term, setTerm] = useState('');
   const [cluster, setCluster] = useState('');
-  const [volume, setVolume] = useState('480');
+  const [volume, setVolume] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -173,8 +181,8 @@ export function SeoIntelligenceView({
       await signalApi.addKeyword(data.project.id, {
         term: term.trim(),
         cluster: cluster.trim() || 'Core Services',
-        monthlyVolume: Number(volume) || 250,
-        difficulty: 38,
+        // Only a volume the user actually knows is sent; otherwise it stays unknown.
+        ...(Number(volume) > 0 ? { monthlyVolume: Number(volume) } : {}),
         currentRank: null,
       });
       setTerm('');
@@ -198,7 +206,7 @@ export function SeoIntelligenceView({
           <Grid columns={{ minWidth: 180, max: 4 }} gap={3} align="end">
             <TextInput label="Keyword or buyer query" value={term} onChange={(v) => setTerm(v)} placeholder="e.g. drain relining cost bristol" />
             <TextInput label="Topic cluster" value={cluster} onChange={(v) => setCluster(v)} placeholder="Drain Relining" />
-            <TextInput label="Monthly volume" value={volume} onChange={(v) => setVolume(v)} />
+            <TextInput label="Monthly volume" isOptional description="Leave blank unless you have a sourced figure" value={volume} onChange={(v) => setVolume(v)} />
             <Button label={submitting ? 'Adding...' : 'Add keyword'} variant="primary" isDisabled={submitting || !term.trim()} onClick={handleAddKeyword} />
           </Grid>
           {feedback && (
@@ -242,7 +250,11 @@ export function SeoIntelligenceView({
               key: 'monthlyVolume',
               header: 'Volume/mo',
               align: 'end',
-              renderCell: (row) => <Text type="body" size="sm" hasTabularNumbers>{row.monthlyVolume.toLocaleString('en-GB')}</Text>,
+              renderCell: (row) => (
+                <Text type="body" size="sm" hasTabularNumbers color={row.monthlyVolume == null ? 'secondary' : undefined}>
+                  {row.monthlyVolume == null ? '—' : row.monthlyVolume.toLocaleString('en-GB')}
+                </Text>
+              ),
             },
             {
               key: 'currentRank',

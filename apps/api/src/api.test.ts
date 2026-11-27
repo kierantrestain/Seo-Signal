@@ -239,6 +239,33 @@ describe('@signal/api integration & security', () => {
     expect(['queued', 'failed', 'completed']).toContain(auditJob.status); // .example does not resolve: retried or failed, never faked
   });
 
+
+  it('completes onboarding with confirmed facts, metric-free portfolios and capability-aware monitoring', async () => {
+    const h = owner({ 'x-signal-tenant': tenantId });
+    const bad = await app.inject({ method: 'POST', url: '/api/onboarding/complete', headers: h, payload: { url: 'http://192.168.1.1', name: 'X' } });
+    expect(bad.statusCode).toBe(400);
+    const res = await app.inject({
+      method: 'POST', url: '/api/onboarding/complete', headers: h,
+      payload: {
+        url: 'https://scriptly.example', name: 'Scriptly', market: 'UK', language: 'en-GB', objective: 'More trial sign-ups',
+        mode: 'professional', description: 'Screenwriting software', offerings: ['Real-time collaboration'], audiences: ['Screenwriters'],
+        competitors: [{ name: 'Final Draft', domain: 'https://finaldraft.example/x' }],
+        keywords: ['scriptly pricing', 'screenwriting software', 'Scriptly Pricing'], prompts: ['What is the best screenwriting software?'],
+        pages: ['https://scriptly.example/pricing', 'https://evil.example/steal'],
+      },
+    });
+    expect(res.statusCode).toBe(201);
+    const body = res.json();
+    expect(body.project).toMatchObject({ operatingMode: 'professional', objective: 'More trial sign-ups', primaryDomain: 'scriptly.example' });
+    expect(body.project.competitors).toEqual([{ name: 'Final Draft', domain: 'finaldraft.example' }]);
+    expect(body.portfolio).toEqual({ keywords: 3, prompts: 1 });
+    expect(body.monitoring.status).toBe('scheduled'); // a Perplexity key was stored earlier in this suite
+    expect(body.initialAudit.pages).toBe(2); // off-domain page rejected
+    const ov = (await app.inject({ method: 'GET', url: `/api/projects/${body.project.id}/overview`, headers: h })).json();
+    expect(ov.keywords).toHaveLength(2); // case-insensitive dedupe
+    expect(ov.keywords.every((k: { monthlyVolume: unknown; dataOrigin: string }) => k.monthlyVolume === null && k.dataOrigin === 'derived')).toBe(true);
+  });
+
   it('executes complete onboarding -> audit -> loop -> approval -> publish -> rollback -> vault -> OVELIO workflow', async () => {
     // 1. HTML audit
     const auditRes = await app.inject({

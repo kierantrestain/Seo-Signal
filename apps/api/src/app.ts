@@ -21,6 +21,7 @@ import {
   opportunities,
   pageAudits,
   projects,
+  prompts,
   restoreTenantBackup,
   revenueEvents,
   strategyMemory,
@@ -51,6 +52,7 @@ import {
   classifyKeywordIntent,
   clusterKeywordsDeterministically,
   crawlLiveUrl,
+  discoverSite,
 } from '@signal/search-infra';
 import {
   ENGINE_CAPABILITIES,
@@ -241,6 +243,162 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     return proj ?? null;
   }
 
+  // ── Onboarding: website address → evidence-backed discovery → confirmed workspace ──
+  const OPERATING_MODES = {
+    essentials: { auditEveryMinutes: 7 * 1440, probePrompts: 0, probeEveryMinutes: 0, defaultBudgetCents: 0 },
+    professional: { auditEveryMinutes: 7 * 1440, probePrompts: 5, probeEveryMinutes: 7 * 1440, defaultBudgetCents: 5000 },
+    autonomous: { auditEveryMinutes: 1440, probePrompts: 10, probeEveryMinutes: 1440, defaultBudgetCents: 15000 },
+  } as const;
+  type OperatingMode = keyof typeof OPERATING_MODES;
+
+  app.post('/api/onboarding/discover', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req, reply) => {
+    requirePermission(req, 'projects:manage');
+    const body = (req.body ?? {}) as { url?: string; language?: string };
+    if (!body.url?.trim()) return reply.code(400).send({ error: 'A website address is required' });
+    try {
+      const discovery = await discoverSite(body.url, { language: body.language });
+      return { discovery };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Discovery failed';
+      return reply.code(/SSRF_BLOCKED|Invalid URL/.test(message) ? 400 : 502).send({ error: message });
+    }
+  });
+
+  app.post('/api/onboarding/complete', async (req, reply) => {
+    requirePermission(req, 'projects:manage');
+    const body = (req.body ?? {}) as {
+      url?: string; name?: string; market?: string; language?: string; objective?: string; mode?: string;
+      monthlyBudgetCents?: number; description?: string; offerings?: string[]; audiences?: string[];
+      competitors?: Array<{ name?: string; domain?: string }>; keywords?: string[]; prompts?: string[]; pages?: string[];
+    };
+    const str = (v: unknown, max = 200) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+    const list = (v: unknown, max: number, len = 120) => (Array.isArray(v) ? v.map((x) => str(x, len)).filter(Boolean).slice(0, max) : []);
+    let siteUrl: URL;
+    try {
+      siteUrl = new URL(assertSafeOutboundUrl(/^https?:\/\//i.test(str(body.url, 500)) ? str(body.url, 500) : `https://${str(body.url, 500)}`));
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : 'Invalid website address' });
+    }
+    const name = str(body.name, 120);
+    if (!name) return reply.code(400).send({ error: 'Confirm the business name' });
+    const mode: OperatingMode = (['essentials', 'professional', 'autonomous'] as const).includes(body.mode as OperatingMode) ? (body.mode as OperatingMode) : 'essentials';
+    const plan = OPERATING_MODES[mode];
+    const budget = Number.isFinite(body.monthlyBudgetCents) ? Math.max(0, Math.min(10_000_000, Math.round(body.monthlyBudgetCents!))) : plan.defaultBudgetCents;
+    const domain = siteUrl.hostname.replace(/^www\./, '');
+    const competitors = (Array.isArray(body.competitors) ? body.competitors : [])
+      .map((c) => ({ name: str(c?.name, 80), domain: str(c?.domain, 120).toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '') }))
+      .filter((c) => c.name)
+      .slice(0, 15);
+
+    const id = `proj_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const [project] = await db
+      .insert(projects)
+      .values({
+        id,
+        tenantId: req.tenantCtx.tenantId,
+        slug: `${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'project'}-${id.slice(-4)}`,
+        name,
+        primaryDomain: domain,
+        additionalDomains: siteUrl.hostname !== domain ? [siteUrl.hostname] : [],
+        brandAliases: [name],
+        competitors,
+        market: str(body.market, 20) || 'UK',
+        language: str(body.language, 20) || 'en-GB',
+        monthlyBudgetCents: budget,
+        objective: str(body.objective, 300) || null,
+        operatingMode: mode,
+        // Facts the user confirmed (their statements), not observations.
+        businessProfile: {
+          description: str(body.description, 600) || null,
+          offerings: list(body.offerings, 20),
+          audiences: list(body.audiences, 10),
+          sourceUrl: siteUrl.toString(),
+          confirmedBy: req.tenantCtx.userId,
+          confirmedAt: new Date().toISOString(),
+        },
+        dataOrigin: 'imported',
+      })
+      .returning();
+
+    const kw = list(body.keywords, 50, 80);
+    if (kw.length) {
+      await db.insert(keywords).values(
+        kw.map((term) => ({
+          id: `kw_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+          tenantId: req.tenantCtx.tenantId,
+          projectId: id,
+          term,
+          cluster: 'Onboarding',
+          intent: classifyKeywordIntent(term, [name]),
+          market: project!.market,
+          monthlyVolume: null,
+          difficulty: null,
+          cpcPence: null,
+          dataOrigin: 'derived',
+          source: 'onboarding',
+        })),
+      ).onConflictDoNothing();
+    }
+    const pr = list(body.prompts, 30, 300);
+    if (pr.length) {
+      await db.insert(prompts).values(
+        pr.map((text) => ({ id: `prm_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`, tenantId: req.tenantCtx.tenantId, projectId: id, text, source: 'onboarding', dataOrigin: 'derived' })),
+      ).onConflictDoNothing();
+    }
+
+    // Recurring work, sized by operating mode and by which providers are actually connected.
+    const created: string[] = [];
+    const homepage = `${siteUrl.origin}/`;
+    created.push((await queue.createSchedule({ tenantId: req.tenantCtx.tenantId, projectId: id, type: 'site_audit', payload: { url: homepage }, intervalMinutes: plan.auditEveryMinutes, createdBy: req.tenantCtx.userId, firstRunAt: new Date(Date.now() + plan.auditEveryMinutes * 60_000) })).id);
+    const keys = await resolveProviderKeys(db, masterKey, req.tenantCtx.tenantId);
+    const liveEngines = (['perplexity', 'chatgpt'] as EngineId[]).filter((e) => probeAvailability(e, keys).available);
+    let monitoring: { status: 'scheduled' | 'not_in_plan' | 'needs_provider_key'; engines: string[]; prompts: number } = { status: 'not_in_plan', engines: [], prompts: 0 };
+    if (plan.probePrompts > 0) {
+      if (!liveEngines.length) monitoring = { status: 'needs_provider_key', engines: [], prompts: 0 };
+      else {
+        const chosen = pr.slice(0, plan.probePrompts);
+        for (const engine of liveEngines) {
+          for (const query of chosen) {
+            created.push((await queue.createSchedule({ tenantId: req.tenantCtx.tenantId, projectId: id, type: 'ai_visibility_probe', payload: { query, engine }, intervalMinutes: plan.probeEveryMinutes, estimatedCostCents: estimateProbeCostCents(engine), createdBy: req.tenantCtx.userId })).id);
+          }
+        }
+        monitoring = { status: 'scheduled', engines: liveEngines, prompts: chosen.length };
+      }
+    }
+
+    // Initial bounded findings: audit the homepage and key pages now (≤ ~12s), queue the rest.
+    const pageSet = new Set<string>([homepage]);
+    for (const p of list(body.pages, 30, 500)) {
+      try {
+        const u = new URL(p);
+        if (u.hostname.replace(/^www\./, '') === domain && pageSet.size < 10) pageSet.add(assertSafeOutboundUrl(u.toString()));
+      } catch { /* skip invalid */ }
+    }
+    const jobIds: string[] = [];
+    for (const url of pageSet) {
+      const { job } = await queue.enqueue({ tenantId: req.tenantCtx.tenantId, projectId: id, type: 'site_audit', idempotencyKey: `onboard:${id}:${url}`, payload: { url } });
+      jobIds.push(job.id);
+    }
+    const deadline = Date.now() + Number(process.env.SIGNAL_ONBOARD_INLINE_MS ?? 12_000);
+    let completedAudits = 0;
+    for (const jobId of jobIds) {
+      if (Date.now() > deadline) break;
+      const claimed = await queue.claimById(jobId, inlineWorkerId);
+      if (!claimed) continue;
+      const done = await runClaimedJob(db, queue, masterKey, claimed, inlineWorkerId);
+      if (done?.status === 'completed') completedAudits += 1;
+    }
+
+    await recordAudit(req.tenantCtx, 'onboarding.completed', 'project', id, { mode, keywords: kw.length, prompts: pr.length, schedules: created.length });
+    return reply.code(201).send({
+      project,
+      portfolio: { keywords: kw.length, prompts: pr.length },
+      schedules: created.length,
+      monitoring,
+      initialAudit: { pages: pageSet.size, completed: completedAudits, queued: pageSet.size - completedAudits },
+    });
+  });
+
   // 2. Command Centre unified overview
   app.get('/api/projects/:projectId/overview', async (req, reply) => {
     requirePermission(req, 'workspace:read');
@@ -366,12 +524,14 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
         cluster: body.cluster?.trim() || 'Uncategorized',
         intent,
         market: project.market,
-        monthlyVolume: body.monthlyVolume ?? 250,
-        difficulty: body.difficulty ?? 40,
+        // Unknown until a data provider or import supplies them. Never defaulted.
+        monthlyVolume: body.monthlyVolume ?? null,
+        difficulty: body.difficulty ?? null,
         currentRank: body.currentRank ?? null,
         targetUrl: body.targetUrl ?? `https://${project.primaryDomain}/`,
         aiOverviewPresent: false,
-        dataOrigin: 'live_observed',
+        dataOrigin: body.monthlyVolume != null || body.difficulty != null ? 'imported' : 'derived',
+        source: 'manual',
       })
       .returning();
 
