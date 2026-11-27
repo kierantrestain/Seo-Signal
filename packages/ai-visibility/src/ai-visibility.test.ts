@@ -92,7 +92,7 @@ describe('@signal/ai-visibility', () => {
       competitors: [],
     };
     await expect(executeVisibilityProbe({ ...base, engine: 'chatgpt' })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
-    await expect(executeVisibilityProbe({ ...base, engine: 'grok', apiKeys: { xai: 'k' } })).rejects.toThrow(/no live adapter/);
+    await expect(executeVisibilityProbe({ ...base, engine: 'grok', apiKeys: {} })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
     const imported = await executeVisibilityProbe({ ...base, engine: 'perplexity', replayResponse: { text: 'Harbourline (https://harbourline.example) is recommended.' } });
     expect([imported.dataOrigin, imported.collectionMethod, imported.costCents]).toEqual(['imported', 'manual_import', 0]);
   });

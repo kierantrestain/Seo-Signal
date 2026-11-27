@@ -392,10 +392,169 @@ CREATE TABLE IF NOT EXISTS prompts (
 CREATE UNIQUE INDEX IF NOT EXISTS prompts_project_text_uidx ON prompts(tenant_id, project_id, lower(text));
 `;
 
+const PRODUCT_COMPLETION_SQL = `
+-- Multi-page crawl runs, grouped issues, sitemap & robots AI crawler telemetry
+CREATE TABLE IF NOT EXISTS crawl_runs (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  seed_url TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'running',
+  max_pages INTEGER NOT NULL DEFAULT 25,
+  pages_discovered INTEGER NOT NULL DEFAULT 0,
+  pages_crawled INTEGER NOT NULL DEFAULT 0,
+  pages_unchanged INTEGER NOT NULL DEFAULT 0,
+  total_defects INTEGER NOT NULL DEFAULT 0,
+  orphan_urls JSONB NOT NULL DEFAULT '[]'::jsonb,
+  robots_summary JSONB,
+  grouped_issues JSONB NOT NULL DEFAULT '[]'::jsonb,
+  avg_readiness_score DOUBLE PRECISION NOT NULL DEFAULT 0,
+  data_origin TEXT NOT NULL DEFAULT 'live_observed',
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  finished_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS crawl_runs_tenant_project_idx ON crawl_runs(tenant_id, project_id, started_at DESC);
+
+ALTER TABLE page_audits ADD COLUMN IF NOT EXISTS crawl_run_id TEXT REFERENCES crawl_runs(id) ON DELETE SET NULL;
+ALTER TABLE page_audits ADD COLUMN IF NOT EXISTS internal_links_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE page_audits ADD COLUMN IF NOT EXISTS lighthouse_json JSONB;
+ALTER TABLE page_audits ADD COLUMN IF NOT EXISTS h1_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE page_audits ADD COLUMN IF NOT EXISTS images_without_alt INTEGER NOT NULL DEFAULT 0;
+
+-- Historical keyword ranking snapshots & SERP intelligence
+CREATE TABLE IF NOT EXISTS rank_snapshots (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  keyword_id TEXT REFERENCES keywords(id) ON DELETE CASCADE,
+  term TEXT NOT NULL,
+  engine TEXT NOT NULL DEFAULT 'google_organic',
+  market TEXT NOT NULL DEFAULT 'UK',
+  rank INTEGER,
+  ranked_url TEXT,
+  ai_overview_present BOOLEAN NOT NULL DEFAULT FALSE,
+  serp_features JSONB NOT NULL DEFAULT '[]'::jsonb,
+  top_results JSONB NOT NULL DEFAULT '[]'::jsonb,
+  data_origin TEXT NOT NULL DEFAULT 'live_observed',
+  observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS rank_snapshots_tenant_project_idx ON rank_snapshots(tenant_id, project_id, observed_at DESC);
+
+-- Backlink & referring domain intelligence
+CREATE TABLE IF NOT EXISTS backlinks (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  source_domain TEXT NOT NULL,
+  source_url TEXT NOT NULL,
+  target_url TEXT NOT NULL,
+  anchor_text TEXT,
+  domain_rank INTEGER,
+  is_dofollow BOOLEAN NOT NULL DEFAULT TRUE,
+  is_lost BOOLEAN NOT NULL DEFAULT FALSE,
+  data_origin TEXT NOT NULL DEFAULT 'live_observed',
+  first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS backlinks_tenant_project_idx ON backlinks(tenant_id, project_id);
+
+-- Continuous verified AI crawler & referral log ingestion
+CREATE TABLE IF NOT EXISTS crawler_log_events (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  bot_name TEXT,
+  vendor TEXT NOT NULL,
+  bot_class TEXT NOT NULL,
+  ai_referrer TEXT,
+  path TEXT NOT NULL,
+  status_code INTEGER NOT NULL,
+  hits INTEGER NOT NULL DEFAULT 1,
+  data_origin TEXT NOT NULL DEFAULT 'live_observed',
+  ingested_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS crawler_log_events_tenant_project_idx ON crawler_log_events(tenant_id, project_id, ingested_at DESC);
+
+-- Enrich opportunities with commercial rationale, affected pages, proposed solution & success criteria
+ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS affected_pages JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS proposed_solution TEXT;
+ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS success_criteria TEXT;
+ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS evidence_refs JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+-- Enrich approvals with version-bound verification & connector target
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS content_version INTEGER;
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS connector_id TEXT;
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS external_verification JSONB;
+
+-- Publishing connectors (WordPress, GitHub PR, Authenticated Webhook)
+CREATE TABLE IF NOT EXISTS publish_connectors (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('wordpress', 'github_pr', 'webhook')),
+  name TEXT NOT NULL,
+  config JSONB NOT NULL DEFAULT '{}'::jsonb,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  last_verified_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS publish_connectors_tenant_project_idx ON publish_connectors(tenant_id, project_id);
+
+-- Executable AI Workforce tasks & run history (Central Assistant + 6 Specialists)
+CREATE TABLE IF NOT EXISTS automation_tasks (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  agent_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  allowed_tools JSONB NOT NULL DEFAULT '[]'::jsonb,
+  steps JSONB NOT NULL DEFAULT '[]'::jsonb,
+  summary TEXT,
+  evidence JSONB NOT NULL DEFAULT '[]'::jsonb,
+  approval_id TEXT,
+  cost_cents DOUBLE PRECISION NOT NULL DEFAULT 0,
+  requested_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  finished_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS automation_tasks_tenant_project_idx ON automation_tasks(tenant_id, project_id, created_at DESC);
+
+-- Saved UI views & date/filter presets
+CREATE TABLE IF NOT EXISTS saved_views (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  section TEXT NOT NULL,
+  name TEXT NOT NULL,
+  filters JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS saved_views_tenant_user_idx ON saved_views(tenant_id, user_id);
+
+-- White-label generated reports & scheduled delivery
+CREATE TABLE IF NOT EXISTS generated_reports (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  report_type TEXT NOT NULL,
+  format TEXT NOT NULL CHECK (format IN ('html', 'csv', 'json')),
+  title TEXT NOT NULL,
+  target_url TEXT,
+  payload_text TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS generated_reports_tenant_idx ON generated_reports(tenant_id, created_at DESC);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { id: '0001_baseline', sql: BASELINE_SQL },
   { id: '0002_budget_reservations_schedules_indexes', sql: BUDGETS_SCHEDULES_SQL },
   { id: '0003_onboarding_profile_prompts_nullable_metrics', sql: ONBOARDING_SQL },
+  { id: '0004_product_completion', sql: PRODUCT_COMPLETION_SQL },
 ];
 
 export const MIGRATION_LOCK_KEY = 7_420_118_003;

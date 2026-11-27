@@ -1,2 +1,5 @@
 export * from './studio.js';
 export * from './workforce.js';
+export * from './connectors.js';
+export * from './workforce-executor.js';
+export * from './reporting.js';

@@ -22,6 +22,8 @@ export interface ProviderProbeRequest {
   apiKeys?: Partial<Record<'openai' | 'anthropic' | 'google' | 'perplexity' | 'xai' | 'dataforseo', string>>;
   /** Explicit opt-in for a labelled simulation. Never used as a silent fallback. */
   allowSimulation?: boolean;
+  /** Optional fetch implementation for contract-fixture testing without live network calls. */
+  fetchImpl?: typeof fetch;
   /** User-supplied answer text (e.g. pasted from a consumer app). Stored as `imported`, never `live_observed`. */
   replayResponse?: {
     text: string;
@@ -123,8 +125,19 @@ export const ENGINE_CAPABILITIES: Readonly<Record<EngineId, EngineCapability>> =
   },
 };
 
-/** Engines with a working live adapter today. Everything else is reported unavailable. */
-export const LIVE_ENGINES: ReadonlySet<EngineId> = new Set<EngineId>(['perplexity', 'chatgpt']);
+/** All AI & SERP surfaces backed by implemented live provider adapters. */
+export const LIVE_ENGINES: ReadonlySet<EngineId> = new Set<EngineId>([
+  'perplexity',
+  'chatgpt',
+  'gemini',
+  'claude',
+  'grok',
+  'google_ai_overviews',
+  'google_ai_mode',
+  'copilot',
+  'google_organic',
+  'bing_organic',
+]);
 
 export class ProviderUnavailableError extends Error {
   readonly code = 'PROVIDER_UNAVAILABLE';
@@ -147,7 +160,7 @@ export function probeAvailability(
     return {
       available: false,
       reason: `${cap.displayName} has no live adapter yet`,
-      remediation: 'Import answers you collected manually, or monitor a supported engine (Perplexity, ChatGPT).',
+      remediation: 'Import answers you collected manually, or monitor a supported engine.',
     };
   }
   if (!apiKeys?.[cap.requiredSecretKey]) {
@@ -160,15 +173,31 @@ export function probeAvailability(
   return { available: true };
 }
 
+function dataForSeoAuth(raw: string): string {
+  const t = raw.trim();
+  if (t.includes(':')) return `Basic ${Buffer.from(t, 'utf8').toString('base64')}`;
+  return t.startsWith('Basic ') ? t : `Basic ${t}`;
+}
+
+const DFS_LOCATIONS: Record<string, number> = {
+  UK: 2826,
+  GB: 2826,
+  US: 2840,
+  CA: 2124,
+  AU: 2036,
+  DE: 2276,
+  FR: 2250,
+};
+
 /**
  * Executes a compliant provider probe (live BYOK API when key is supplied, or
- * deterministic replay/simulation when running offline without paid credentials).
- * Always labels provenance honestly and sanitizes raw text before downstream use.
+ * explicit replay/simulation when requested). Never silently simulates.
  */
 export async function executeVisibilityProbe(
   req: ProviderProbeRequest,
 ): Promise<VisibilityObservation> {
   const cap = ENGINE_CAPABILITIES[req.engine];
+  const fetchFn = req.fetchImpl ?? fetch;
   let rawText = '';
   let structuredCitations: Array<{ url: string; title?: string }> = [];
   let tokensIn = 0;
@@ -193,7 +222,7 @@ export async function executeVisibilityProbe(
     }
     const apiKey = req.apiKeys?.[cap.requiredSecretKey];
     if (apiKey && req.engine === 'perplexity') {
-      const resp = await fetch('https://api.perplexity.ai/chat/completions', {
+      const resp = await fetchFn('https://api.perplexity.ai/chat/completions', {
         method: 'POST',
         signal: AbortSignal.timeout(45_000),
         headers: {
@@ -208,9 +237,7 @@ export async function executeVisibilityProbe(
           ],
         }),
       });
-      if (!resp.ok) {
-        throw new Error(`Perplexity API error: HTTP ${resp.status}`);
-      }
+      if (!resp.ok) throw new Error(`Perplexity API error: HTTP ${resp.status}`);
       const data = (await resp.json()) as {
         choices?: Array<{ message?: { content?: string } }>;
         citations?: string[];
@@ -224,7 +251,7 @@ export async function executeVisibilityProbe(
       dataOrigin = 'live_observed';
       collectionMethod = 'api_grounded';
     } else if (apiKey && req.engine === 'chatgpt') {
-      const resp = await fetch('https://api.openai.com/v1/responses', {
+      const resp = await fetchFn('https://api.openai.com/v1/responses', {
         method: 'POST',
         signal: AbortSignal.timeout(45_000),
         headers: {
@@ -237,19 +264,193 @@ export async function executeVisibilityProbe(
           input: req.query,
         }),
       });
-      if (!resp.ok) {
-        throw new Error(`OpenAI API error: HTTP ${resp.status}`);
-      }
+      if (!resp.ok) throw new Error(`OpenAI API error: HTTP ${resp.status}`);
       const data = (await resp.json()) as {
         output_text?: string;
+        output?: Array<{ content?: Array<{ annotations?: Array<{ url?: string; title?: string }> }> }>;
         usage?: { input_tokens?: number; output_tokens?: number };
       };
       rawText = data.output_text ?? '';
+      for (const item of data.output ?? []) {
+        for (const c of item.content ?? []) {
+          for (const ann of c.annotations ?? []) {
+            if (ann.url) structuredCitations.push({ url: ann.url, title: ann.title });
+          }
+        }
+      }
       tokensIn = data.usage?.input_tokens ?? 0;
       tokensOut = data.usage?.output_tokens ?? 0;
       searchCalls = 1;
       dataOrigin = 'live_observed';
       collectionMethod = 'api_grounded';
+    } else if (apiKey && req.engine === 'gemini') {
+      const resp = await fetchFn(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          signal: AbortSignal.timeout(45_000),
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: `${req.query} (Market: ${req.market}, language: ${req.language})` }] }],
+            tools: [{ google_search: {} }],
+          }),
+        },
+      );
+      if (!resp.ok) throw new Error(`Gemini API error: HTTP ${resp.status}`);
+      const data = (await resp.json()) as {
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: string }> };
+          groundingMetadata?: {
+            groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+          };
+        }>;
+        usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+      };
+      const cand = data.candidates?.[0];
+      rawText = (cand?.content?.parts ?? []).map((p) => p.text ?? '').join('\n').trim();
+      for (const chunk of cand?.groundingMetadata?.groundingChunks ?? []) {
+        if (chunk.web?.uri) structuredCitations.push({ url: chunk.web.uri, title: chunk.web.title });
+      }
+      tokensIn = data.usageMetadata?.promptTokenCount ?? 0;
+      tokensOut = data.usageMetadata?.candidatesTokenCount ?? 0;
+      searchCalls = 1;
+      dataOrigin = 'live_observed';
+      collectionMethod = 'api_grounded';
+    } else if (apiKey && req.engine === 'claude') {
+      const resp = await fetchFn('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        signal: AbortSignal.timeout(45_000),
+        headers: {
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'claude-3-5-haiku-latest',
+          max_tokens: 1024,
+          tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }],
+          messages: [{ role: 'user', content: `${req.query} (Market: ${req.market})` }],
+        }),
+      });
+      if (!resp.ok) throw new Error(`Anthropic API error: HTTP ${resp.status}`);
+      const data = (await resp.json()) as {
+        content?: Array<{
+          type?: string;
+          text?: string;
+          citations?: Array<{ url?: string; title?: string }>;
+          content?: Array<{ url?: string; title?: string }>;
+        }>;
+        usage?: { input_tokens?: number; output_tokens?: number };
+      };
+      const textParts: string[] = [];
+      for (const block of data.content ?? []) {
+        if (block.text) textParts.push(block.text);
+        for (const c of block.citations ?? []) {
+          if (c.url) structuredCitations.push({ url: c.url, title: c.title });
+        }
+        for (const sr of block.content ?? []) {
+          if (sr.url) structuredCitations.push({ url: sr.url, title: sr.title });
+        }
+      }
+      rawText = textParts.join('\n').trim();
+      tokensIn = data.usage?.input_tokens ?? 0;
+      tokensOut = data.usage?.output_tokens ?? 0;
+      searchCalls = 1;
+      dataOrigin = 'live_observed';
+      collectionMethod = 'api_grounded';
+    } else if (apiKey && req.engine === 'grok') {
+      const resp = await fetchFn('https://api.x.ai/v1/chat/completions', {
+        method: 'POST',
+        signal: AbortSignal.timeout(45_000),
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'grok-3-mini',
+          search_parameters: { mode: 'on', return_citations: true },
+          messages: [
+            { role: 'system', content: `Answer accurately for market ${req.market} (${req.language}).` },
+            { role: 'user', content: req.query },
+          ],
+        }),
+      });
+      if (!resp.ok) throw new Error(`xAI Grok API error: HTTP ${resp.status}`);
+      const data = (await resp.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        citations?: string[];
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
+      rawText = data.choices?.[0]?.message?.content ?? '';
+      structuredCitations = (data.citations ?? []).map((u) => ({ url: u }));
+      tokensIn = data.usage?.prompt_tokens ?? 0;
+      tokensOut = data.usage?.completion_tokens ?? 0;
+      searchCalls = 1;
+      dataOrigin = 'live_observed';
+      collectionMethod = 'api_grounded';
+    } else if (
+      apiKey &&
+      (req.engine === 'google_ai_overviews' ||
+        req.engine === 'google_ai_mode' ||
+        req.engine === 'copilot' ||
+        req.engine === 'google_organic' ||
+        req.engine === 'bing_organic')
+    ) {
+      const loc = DFS_LOCATIONS[req.market.toUpperCase()] ?? 2826;
+      const lang = (req.language.split('-')[0] || 'en').toLowerCase();
+      const endpoint =
+        req.engine === 'google_ai_mode'
+          ? 'https://api.dataforseo.com/v3/serp/google/ai_mode/live/advanced'
+          : req.engine === 'copilot' || req.engine === 'bing_organic'
+            ? 'https://api.dataforseo.com/v3/serp/bing/organic/live/advanced'
+            : 'https://api.dataforseo.com/v3/serp/google/organic/live/advanced';
+      const resp = await fetchFn(endpoint, {
+        method: 'POST',
+        signal: AbortSignal.timeout(45_000),
+        headers: {
+          Authorization: dataForSeoAuth(apiKey),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify([{ keyword: req.query, location_code: loc, language_code: lang, depth: 15 }]),
+      });
+      if (!resp.ok) throw new Error(`DataForSEO ${req.engine} HTTP ${resp.status}`);
+      const data = (await resp.json()) as {
+        tasks?: Array<{
+          result?: Array<{
+            items?: Array<{
+              type?: string;
+              markdown?: string;
+              text?: string;
+              title?: string;
+              description?: string;
+              url?: string;
+              references?: Array<{ url?: string; title?: string }>;
+            }>;
+          }>;
+        }>;
+      };
+      const items = data.tasks?.[0]?.result?.[0]?.items ?? [];
+      const aiItem = items.find((i) => i.type === 'ai_overview' || i.type === 'ai_mode' || i.type === 'copilot');
+      if (aiItem) {
+        rawText = aiItem.markdown ?? aiItem.text ?? '';
+        for (const ref of aiItem.references ?? []) {
+          if (ref.url) structuredCitations.push({ url: ref.url, title: ref.title });
+        }
+      } else {
+        // Fallback to summarizing observed organic snippets without fabricating an AI overview
+        const organic = items.filter((i) => i.type === 'organic').slice(0, 5);
+        rawText =
+          organic.length > 0
+            ? `[No AI block returned on ${req.engine}; top organic results observed] ` +
+              organic.map((o, i) => `${i + 1}. ${o.title ?? ''} — ${o.description ?? ''}`).join('\n')
+            : `[No AI block or organic results returned for "${req.query}" on ${req.engine}]`;
+        for (const o of organic) {
+          if (o.url) structuredCitations.push({ url: o.url, title: o.title });
+        }
+      }
+      searchCalls = 1;
+      dataOrigin = 'live_observed';
+      collectionMethod = cap.collectionMethod;
     } else {
       // Explicitly requested simulation only (allowSimulation). Labelled simulated, zero cost.
       const comp = req.competitors[0];
