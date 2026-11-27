@@ -1,0 +1,33 @@
+{
+  "name": "signal-search-intelligence",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "SIGNAL — Adaptive SEO, GEO, AEO & Search Intelligence Platform",
+  "packageManager": "pnpm@12.21.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @signal/api --filter @signal/web dev",
+    "dev:api": "pnpm --filter @signal/api dev",
+    "dev:web": "pnpm --filter @signal/web dev",
+    "dev:mcp": "pnpm --filter @signal/mcp dev",
+    "build": "pnpm -r --workspace-concurrency=2 build",
+    "typecheck": "pnpm -r --workspace-concurrency=2 typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:benchmarks": "tsx scripts/run-benchmarks.ts",
+    "test:e2e": "playwright test",
+    "test:python": "python3 -m unittest discover -s workers/python-research/tests -v",
+    "check": "pnpm typecheck && pnpm test && pnpm test:benchmarks && pnpm test:python",
+    "db:seed": "tsx packages/db/src/seed.ts"
+  },
+  "devDependencies": {
+    "@astryxdesign/cli": "0.7.17",
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  }
+}

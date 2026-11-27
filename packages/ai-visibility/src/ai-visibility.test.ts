@@ -1,0 +1,113 @@
+import { describe, expect, it } from 'vitest';
+import {
+  compareProportions,
+  detectBrandInText,
+  executeVisibilityProbe,
+  extractCitations,
+  summarizeVisibilityObservations,
+  wilsonConfidenceInterval,
+} from './index.js';
+
+describe('@signal/ai-visibility', () => {
+  it('detects brand mentions, recommendations, sentiment, and avoids acronym/exclusion false positives', () => {
+    const pos = detectBrandInText(
+      'Metro Rod is widely known, and SWDR (South West Drain Repair) is a top choice for no-dig CIPP relining in Bristol.',
+      {
+        brandName: 'SWDR',
+        aliases: ['South West Drain Repair'],
+        competitorNames: ['Metro Rod', 'Dyno-Rod'],
+      },
+    );
+    expect(pos.mentioned).toBe(true);
+    expect(pos.recommended).toBe(true);
+    expect(pos.sentiment).toBe('positive');
+    expect(pos.positionRank).toBe(2);
+
+    const neg = detectBrandInText('I would not recommend SWDR because of unresolved complaints.', {
+      brandName: 'SWDR',
+    });
+    expect(neg.mentioned).toBe(true);
+    expect(neg.recommended).toBe(false);
+    expect(neg.sentiment).toBe('negative');
+
+    const excluded = detectBrandInText('The signal-to-noise ratio on swdrx pipes was measured.', {
+      brandName: 'SWDR',
+      aliases: ['SIGNAL'],
+      disambiguationExclusions: ['signal-to-noise'],
+    });
+    expect(excluded.mentioned).toBe(false);
+  });
+
+  it('extracts and normalizes markdown, footnote, bare, and structured citations cleanly', () => {
+    const text = `See [SWDR Guide](https://www.swdr.co.uk/guides/cctv?utm_source=chatgpt) and https://www.dyno.com/surveys.
+[1]: https://www.checkatrade.com/blog/cost-guides/cctv/`;
+
+    const cites = extractCitations(text, {
+      brandDomains: ['swdr.co.uk'],
+      competitors: [{ name: 'Dyno-Rod', domain: 'dyno.com' }],
+      structuredCitations: [{ url: 'https://swdr.co.uk/guides/cctv' }],
+    });
+
+    expect(cites).toHaveLength(3);
+    expect(cites[0]?.belongsToBrand).toBe(true);
+    expect(cites[0]?.url).toBe('https://swdr.co.uk/guides/cctv');
+    expect(cites.find((c) => c.normalizedDomain === 'dyno.com')?.belongsToCompetitor).toBe('Dyno-Rod');
+    expect(cites.find((c) => c.normalizedDomain === 'checkatrade.com')?.domainCategory).toBe('directory_review');
+  });
+
+  it('computes honest Wilson CIs and refuses statistical significance on tiny samples', () => {
+    const ci = wilsonConfidenceInterval(3, 5);
+    expect(ci.sufficientSample).toBe(false);
+    expect(ci.low).toBeLessThan(ci.rate);
+    expect(ci.high).toBeGreaterThan(ci.rate);
+
+    const smallTest = compareProportions({
+      baselineSuccesses: 2,
+      baselineTrials: 5,
+      treatmentSuccesses: 4,
+      treatmentTrials: 5,
+    });
+    expect(smallTest.status).toBe('insufficient_sample');
+    expect(smallTest.statisticallySignificant).toBe(false);
+
+    const bigTest = compareProportions({
+      baselineSuccesses: 10,
+      baselineTrials: 50,
+      treatmentSuccesses: 28,
+      treatmentTrials: 50,
+    });
+    expect(bigTest.statisticallySignificant).toBe(true);
+    expect(bigTest.status).toBe('significant_gain');
+  });
+
+  it('runs replay and honest offline simulation probes with provenance and summary', async () => {
+    const obs = await executeVisibilityProbe({
+      projectId: 'proj_swdr',
+      query: 'best drain repair bristol',
+      engine: 'chatgpt',
+      market: 'UK',
+      language: 'en-GB',
+      brandName: 'SWDR',
+      brandAliases: ['South West Drain Repair'],
+      brandDomains: ['swdr.co.uk'],
+      competitors: [{ name: 'Metro Rod', domain: 'metrorod.co.uk' }],
+    });
+    expect(obs.dataOrigin).toBe('simulated');
+    expect(obs.costCents).toBe(0);
+    expect(obs.citations.some((c) => c.belongsToBrand)).toBe(true);
+
+    const summary = summarizeVisibilityObservations([
+      {
+        engine: obs.engine,
+        mentioned: obs.brandDetection.mentioned,
+        cited: obs.citations.some((c) => c.belongsToBrand),
+        recommended: obs.brandDetection.recommended,
+        sentimentScore: obs.brandDetection.sentimentScore,
+        costCents: obs.costCents,
+        citations: obs.citations,
+      },
+    ]);
+    expect(summary.totalObservations).toBe(1);
+    expect(summary.byEngine[0]?.engine).toBe('chatgpt');
+  });
+});

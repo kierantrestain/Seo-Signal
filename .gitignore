@@ -1,0 +1,14 @@
+node_modules/
+dist/
+build/
+.vite/
+coverage/
+*.log
+.env
+.env.local
+.signal-data/
+__pycache__/
+*.pyc
+.pytest_cache/
+playwright-report/
+test-results/

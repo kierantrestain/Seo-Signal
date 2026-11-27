@@ -1,0 +1,290 @@
+import {
+  pgTable,
+  text,
+  integer,
+  boolean,
+  doublePrecision,
+  timestamp,
+  jsonb,
+  uniqueIndex,
+  index,
+} from 'drizzle-orm/pg-core';
+
+export const tenants = pgTable('tenants', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  slug: text('slug').notNull().unique(),
+  licenseKey: text('license_key').notNull(),
+  licenseTier: text('license_tier').notNull().default('perpetual_agency'),
+  whiteLabelBrand: jsonb('white_label_brand').$type<{
+    brandName?: string;
+    accentHex?: string;
+    reportFooter?: string;
+  }>(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const users = pgTable('users', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  email: text('email').notNull().unique(),
+  name: text('name').notNull(),
+  role: text('role').notNull().default('admin'),
+  passwordHash: text('password_hash').notNull(),
+  apiTokenHash: text('api_token_hash'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const projects = pgTable('projects', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  slug: text('slug').notNull(),
+  name: text('name').notNull(),
+  primaryDomain: text('primary_domain').notNull(),
+  additionalDomains: jsonb('additional_domains').$type<string[]>().default([]).notNull(),
+  brandAliases: jsonb('brand_aliases').$type<string[]>().default([]).notNull(),
+  competitors: jsonb('competitors').$type<Array<{ name: string; domain: string }>>().default([]).notNull(),
+  market: text('market').notNull().default('UK'),
+  language: text('language').notNull().default('en-GB'),
+  currency: text('currency').notNull().default('GBP'),
+  monthlyBudgetCents: integer('monthly_budget_cents').notNull().default(50000),
+  monthlySpendCents: doublePrecision('monthly_spend_cents').notNull().default(0),
+  benchmarkOptIn: boolean('benchmark_opt_in').notNull().default(false),
+  dataOrigin: text('data_origin').notNull().default('live_observed'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => [
+  uniqueIndex('projects_tenant_slug_uidx').on(t.tenantId, t.slug),
+]);
+
+export const encryptedSecrets = pgTable('encrypted_secrets', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  projectId: text('project_id').references(() => projects.id, { onDelete: 'cascade' }),
+  provider: text('provider').notNull(),
+  keyName: text('key_name').notNull(),
+  ciphertext: text('ciphertext').notNull(),
+  iv: text('iv').notNull(),
+  authTag: text('auth_tag').notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => [
+  uniqueIndex('secrets_tenant_provider_key_uidx').on(t.tenantId, t.provider, t.keyName),
+]);
+
+export const pageAudits = pgTable('page_audits', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  url: text('url').notNull(),
+  finalUrl: text('final_url').notNull(),
+  statusCode: integer('status_code').notNull(),
+  contentHash: text('content_hash').notNull(),
+  responseTimeMs: integer('response_time_ms').notNull(),
+  title: text('title'),
+  metaDescription: text('meta_description'),
+  canonicalUrl: text('canonical_url'),
+  metaRobots: text('meta_robots'),
+  wordCount: integer('word_count').notNull().default(0),
+  readinessScore: doublePrecision('readiness_score').notNull().default(0),
+  structuredDataTypes: jsonb('structured_data_types').$type<string[]>().default([]).notNull(),
+  defects: jsonb('defects').$type<Array<Record<string, unknown>>>().default([]).notNull(),
+  dataOrigin: text('data_origin').notNull().default('live_observed'),
+  fetchedAt: timestamp('fetched_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => [
+  index('page_audits_tenant_project_idx').on(t.tenantId, t.projectId),
+]);
+
+export const visibilityObservations = pgTable('visibility_observations', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  query: text('query').notNull(),
+  engine: text('engine').notNull(),
+  collectionMethod: text('collection_method').notNull(),
+  providerVersion: text('provider_version').notNull(),
+  market: text('market').notNull(),
+  language: text('language').notNull(),
+  dataOrigin: text('data_origin').notNull(),
+  rawResponseText: text('raw_response_text').notNull(),
+  mentioned: boolean('mentioned').notNull().default(false),
+  recommended: boolean('recommended').notNull().default(false),
+  cited: boolean('cited').notNull().default(false),
+  sentiment: text('sentiment').notNull().default('neutral'),
+  sentimentScore: doublePrecision('sentiment_score').notNull().default(0),
+  positionRank: integer('position_rank'),
+  brandDetection: jsonb('brand_detection').$type<Record<string, unknown>>().notNull(),
+  citations: jsonb('citations').$type<Array<Record<string, unknown>>>().default([]).notNull(),
+  costCents: doublePrecision('cost_cents').notNull().default(0),
+  tokensIn: integer('tokens_in').notNull().default(0),
+  tokensOut: integer('tokens_out').notNull().default(0),
+  observedAt: timestamp('observed_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => [
+  index('vis_obs_tenant_project_idx').on(t.tenantId, t.projectId),
+]);
+
+export const keywords = pgTable('keywords', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  term: text('term').notNull(),
+  cluster: text('cluster').notNull(),
+  intent: text('intent').notNull(), // informational | commercial | transactional | navigational
+  market: text('market').notNull().default('UK'),
+  monthlyVolume: integer('monthly_volume').notNull().default(0),
+  difficulty: integer('difficulty').notNull().default(50),
+  currentRank: integer('current_rank'),
+  previousRank: integer('previous_rank'),
+  cpcPence: integer('cpc_pence').notNull().default(0),
+  targetUrl: text('target_url'),
+  aiOverviewPresent: boolean('ai_overview_present').notNull().default(false),
+  dataOrigin: text('data_origin').notNull().default('live_observed'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const opportunities = pgTable('opportunities', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  title: text('title').notNull(),
+  summary: text('summary').notNull(),
+  category: text('category').notNull(),
+  priorityScore: doublePrecision('priority_score').notNull(),
+  estimatedMonthlyValueCents: integer('estimated_monthly_value_cents').notNull().default(0),
+  evidenceStrength: doublePrecision('evidence_strength').notNull().default(0.5),
+  confidence: doublePrecision('confidence').notNull().default(0.5),
+  estimatedCostCents: doublePrecision('estimated_cost_cents').notNull().default(0),
+  effortLevel: text('effort_level').notNull().default('medium'),
+  riskLevel: text('risk_level').notNull().default('low'),
+  targetUrl: text('target_url'),
+  targetQuery: text('target_query'),
+  linkedDiagnosisStage: text('linked_diagnosis_stage'),
+  status: text('status').notNull().default('open'),
+  dataOrigin: text('data_origin').notNull().default('live_observed'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const contentDocuments = pgTable('content_documents', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  title: text('title').notNull(),
+  targetUrl: text('target_url').notNull(),
+  targetQuery: text('target_query').notNull(),
+  version: integer('version').notNull().default(1),
+  status: text('status').notNull().default('draft'),
+  bodyMarkdown: text('body_markdown').notNull(),
+  previousBodyMarkdown: text('previous_body_markdown'),
+  briefJson: jsonb('brief_json').$type<Record<string, unknown>>(),
+  factualGateReport: jsonb('factual_gate_report').$type<Record<string, unknown>>(),
+  cmsTarget: text('cms_target').default('git_pr'),
+  publishedAt: timestamp('published_at', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const experiments = pgTable('experiments', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  name: text('name').notNull(),
+  hypothesis: text('hypothesis').notNull(),
+  strategyKey: text('strategy_key').notNull(),
+  targetEngine: text('target_engine').notNull(),
+  targetUrl: text('target_url').notNull(),
+  status: text('status').notNull().default('simulated'),
+  controlQueries: jsonb('control_queries').$type<string[]>().default([]).notNull(),
+  treatmentQueries: jsonb('treatment_queries').$type<string[]>().default([]).notNull(),
+  holdoutQueries: jsonb('holdout_queries').$type<string[]>().default([]).notNull(),
+  baselineMetric: doublePrecision('baseline_metric').notNull().default(0),
+  simulatedMetric: doublePrecision('simulated_metric').notNull().default(0),
+  observedLiveMetric: doublePrecision('observed_live_metric'),
+  confidenceInterval: jsonb('confidence_interval').$type<{ low: number; high: number }>(),
+  rollbackSnapshot: jsonb('rollback_snapshot').$type<Record<string, unknown>>(),
+  dataOrigin: text('data_origin').notNull().default('simulated'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const strategyMemory = pgTable('strategy_memory', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  strategyKey: text('strategy_key').notNull(),
+  version: integer('version').notNull().default(1),
+  name: text('name').notNull(),
+  description: text('description').notNull(),
+  applicableEngines: jsonb('applicable_engines').$type<string[]>().default([]).notNull(),
+  applicableIntents: jsonb('applicable_intents').$type<string[]>().default([]).notNull(),
+  successes: integer('successes').notNull().default(0),
+  failures: integer('failures').notNull().default(0),
+  avgLift: doublePrecision('avg_lift').notNull().default(0),
+  avgCostCents: doublePrecision('avg_cost_cents').notNull().default(0),
+  confidence: doublePrecision('confidence').notNull().default(0.5),
+  limitations: text('limitations').notNull().default(''),
+  status: text('status').notNull().default('active'), // active | superseded | rolled_back
+  expiresAt: timestamp('expires_at', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const approvals = pgTable('approvals', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  entityType: text('entity_type').notNull(), // content_publish | schema_patch | experiment_launch | strategy_update
+  entityId: text('entity_id').notNull(),
+  title: text('title').notNull(),
+  summary: text('summary').notNull(),
+  beforeSnapshot: jsonb('before_snapshot').$type<Record<string, unknown>>(),
+  afterSnapshot: jsonb('after_snapshot').$type<Record<string, unknown>>(),
+  status: text('status').notNull().default('pending_approval'),
+  requestedBy: text('requested_by').notNull(),
+  decidedBy: text('decided_by'),
+  decisionNotes: text('decision_notes'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  decidedAt: timestamp('decided_at', { withTimezone: true }),
+});
+
+export const jobs = pgTable('jobs', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  type: text('type').notNull(),
+  idempotencyKey: text('idempotency_key').notNull(),
+  status: text('status').notNull().default('queued'), // queued | running | completed | failed | cancelled
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  result: jsonb('result').$type<Record<string, unknown>>(),
+  errorMessage: text('error_message'),
+  attempts: integer('attempts').notNull().default(0),
+  maxAttempts: integer('max_attempts').notNull().default(3),
+  estimatedCostCents: doublePrecision('estimated_cost_cents').notNull().default(0),
+  actualCostCents: doublePrecision('actual_cost_cents').notNull().default(0),
+  leaseOwner: text('lease_owner'),
+  leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+  runAfter: timestamp('run_after', { withTimezone: true }).defaultNow().notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => [
+  uniqueIndex('jobs_tenant_idempotency_uidx').on(t.tenantId, t.idempotencyKey),
+  index('jobs_status_run_after_idx').on(t.status, t.runAfter),
+]);
+
+export const revenueEvents = pgTable('revenue_events', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  projectId: text('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  sourceChannel: text('source_channel').notNull(), // organic_google | ai_chatgpt | ai_perplexity | ai_gemini | direct
+  crmAdapter: text('crm_adapter').notNull().default('ovelio'),
+  externalRef: text('external_ref'),
+  landingUrl: text('landing_url').notNull(),
+  eventType: text('event_type').notNull(), // referral | enquiry | qualified_lead | conversion
+  valueCents: integer('value_cents').notNull().default(0),
+  dataOrigin: text('data_origin').notNull().default('live_observed'),
+  occurredAt: timestamp('occurred_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const auditLogs = pgTable('audit_logs', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull().references(() => tenants.id, { onDelete: 'cascade' }),
+  actorId: text('actor_id').notNull(),
+  action: text('action').notNull(),
+  resourceType: text('resource_type').notNull(),
+  resourceId: text('resource_id').notNull(),
+  metadata: jsonb('metadata').$type<Record<string, unknown>>(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});

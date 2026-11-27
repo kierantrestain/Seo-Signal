@@ -1,0 +1,21 @@
+{
+  "name": "@signal/mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@signal/contracts": "workspace:*",
+    "@signal/db": "workspace:*",
+    "@signal/search-infra": "workspace:*",
+    "@signal/ai-visibility": "workspace:*",
+    "@signal/intelligence": "workspace:*",
+    "@signal/content-execution": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.11.0",
+    "zod": "^3.24.2"
+  }
+}

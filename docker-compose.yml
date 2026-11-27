@@ -1,0 +1,56 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: signal
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-signal_dev_change_me}
+      POSTGRES_DB: signal
+    ports:
+      - "5432:5432"
+    volumes:
+      - signal_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U signal -d signal"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: "4000"
+      HOST: "0.0.0.0"
+      DATABASE_URL: postgres://signal:${POSTGRES_PASSWORD:-signal_dev_change_me}@postgres:5432/signal
+      SIGNAL_MASTER_KEY: ${SIGNAL_MASTER_KEY:-replace-with-32-char-secret-key-prod}
+    ports:
+      - "4000:4000"
+
+  web:
+    image: node:22-slim
+    working_dir: /app
+    depends_on:
+      - api
+    environment:
+      SIGNAL_API_URL: http://api:4000
+    ports:
+      - "5173:4173"
+    volumes:
+      - .:/app
+    command: ["sh", "-c", "corepack enable && pnpm --filter @signal/web preview --host 0.0.0.0 --port 4173"]
+
+  python-research:
+    image: python:3.12-slim
+    working_dir: /worker
+    volumes:
+      - ./workers/python-research:/worker
+    command: ["python3", "worker.py"]
+
+volumes:
+  signal_pgdata:
