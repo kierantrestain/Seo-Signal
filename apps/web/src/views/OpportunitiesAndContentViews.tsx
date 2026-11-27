@@ -68,6 +68,26 @@ export function OpportunitiesSection({
     }
   }
 
+  async function handleUpdateOpportunity(
+    opportunityId: string,
+    patch: { status?: 'open' | 'in_progress' | 'approved' | 'implemented' | 'verified' | 'dismissed'; assignedTo?: string },
+  ) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await signalApi.updateOpportunity(data.project.id, opportunityId, patch);
+      setNotice({
+        status: 'info',
+        text: `Updated "${res.opportunity.title}" (${res.opportunity.status.replace(/_/g, ' ')}).`,
+      });
+      await onRefresh();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to update opportunity.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <Stack direction="vertical" gap={5}>
       <Card padding={4}>
@@ -128,6 +148,7 @@ export function OpportunitiesSection({
                     <Text type="body" size="sm" color="secondary">{opp.summary}</Text>
                   </Stack>
                   <Stack direction="horizontal" gap={1.5} wrap="wrap">
+                    <Token label={opp.status.replace(/_/g, ' ')} size="sm" />
                     <Token label={`Priority ${Math.round(opp.priorityScore)}`} size="sm" />
                     <Token label={opp.category.replace(/_/g, ' ')} size="sm" />
                     <Token label={`${opp.effortLevel} effort`} size="sm" />
@@ -192,7 +213,40 @@ export function OpportunitiesSection({
                   <Text type="code" size="xsm" color="secondary">
                     {opp.targetUrl || (opp.affectedPages?.[0] ?? '')} {opp.targetQuery ? `· Query: "${opp.targetQuery}"` : ''}
                   </Text>
-                  <Stack direction="horizontal" gap={2}>
+                  <Stack direction="horizontal" gap={2} align="center" wrap="wrap">
+                    <Selector
+                      label="Status"
+                      isLabelHidden
+                      size="sm"
+                      value={opp.status}
+                      onChange={(v) => {
+                        if (
+                          v === 'open' ||
+                          v === 'in_progress' ||
+                          v === 'approved' ||
+                          v === 'implemented' ||
+                          v === 'verified' ||
+                          v === 'dismissed'
+                        ) {
+                          void handleUpdateOpportunity(opp.id, { status: v });
+                        }
+                      }}
+                      options={[
+                        { value: 'open', label: 'Open' },
+                        { value: 'in_progress', label: 'In progress' },
+                        { value: 'approved', label: 'Approved' },
+                        { value: 'implemented', label: 'Implemented' },
+                        { value: 'verified', label: 'Verified' },
+                        { value: 'dismissed', label: 'Dismissed' },
+                      ]}
+                    />
+                    <Button
+                      label="Assign"
+                      variant="ghost"
+                      size="sm"
+                      isDisabled={busy}
+                      onClick={() => void handleUpdateOpportunity(opp.id, { status: 'in_progress', assignedTo: 'workspace-owner' })}
+                    />
                     <Button label="Draft in content" variant="primary" size="sm" onClick={() => onDraftInContent(opp)} />
                     <Button label="Test in optimisation lab" variant="secondary" size="sm" onClick={() => onTestInAutomation(opp)} />
                   </Stack>
@@ -218,7 +272,7 @@ export function ContentSection({
   onNavigate,
 }: {
   data: OverviewResponse;
-  prefill?: { title: string; targetUrl: string; targetQuery: string; briefNote?: string } | null;
+  prefill?: { opportunityId?: string; title: string; targetUrl: string; targetQuery: string; briefNote?: string } | null;
   onRefresh: () => Promise<void>;
   onNavigate: (section: string) => void;
 }) {
@@ -279,6 +333,32 @@ export function ContentSection({
 
   function insertSnippet(snippet: string) {
     setBodyMarkdown((prev) => `${prev}${prev.endsWith('\n') || !prev ? '' : '\n'}${snippet}\n`);
+  }
+
+  async function handleGenerateGroundedBrief() {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await signalApi.generateContentBrief(data.project.id, {
+        opportunityId: prefill?.opportunityId,
+        targetQuery: targetQuery.trim() || undefined,
+        targetUrl: targetUrl.trim() || undefined,
+      });
+      setSelectedId('');
+      setTitle(res.draft.title);
+      setTargetUrl(res.draft.targetUrl);
+      setTargetQuery(res.draft.targetQuery);
+      setBodyMarkdown(res.draft.bodyMarkdown);
+      setSourceEvidence(res.draft.sourceEvidenceText);
+      setFeedback({
+        status: 'info',
+        text: `Generated evidence-grounded draft from project audits, keywords, and citations (Factual Gate ${res.draft.factualGate.score}/100).`,
+      });
+    } catch (err) {
+      setFeedback({ status: 'error', text: err instanceof Error ? err.message : 'Unable to generate grounded brief.' });
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function handleSaveNew() {
@@ -409,11 +489,20 @@ export function ContentSection({
                 <Text type="large" size="base" weight="medium">
                   {activeDoc ? `Visual editor (v${activeDoc.version})` : 'New content draft'}
                 </Text>
-                <SegmentedControl value={editorMode} onChange={(v) => setEditorMode(v as 'write' | 'preview' | 'diff')} label="Editor view mode">
-                  <SegmentedControlItem value="write" label="Edit" />
-                  <SegmentedControlItem value="preview" label="Preview" />
-                  <SegmentedControlItem value="diff" label="Diff" />
-                </SegmentedControl>
+                <Stack direction="horizontal" gap={2} align="center" wrap="wrap">
+                  <Button
+                    label={busy ? 'Generating…' : 'Generate grounded draft'}
+                    variant="secondary"
+                    size="sm"
+                    isDisabled={busy}
+                    onClick={() => void handleGenerateGroundedBrief()}
+                  />
+                  <SegmentedControl value={editorMode} onChange={(v) => setEditorMode(v as 'write' | 'preview' | 'diff')} label="Editor view mode">
+                    <SegmentedControlItem value="write" label="Edit" />
+                    <SegmentedControlItem value="preview" label="Preview" />
+                    <SegmentedControlItem value="diff" label="Diff" />
+                  </SegmentedControl>
+                </Stack>
               </Stack>
 
               <TextInput label="Document title" value={title} onChange={setTitle} placeholder="Commercial CCTV drain survey pricing guide" />

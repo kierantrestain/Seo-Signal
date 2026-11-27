@@ -12,7 +12,6 @@ import {
   desc,
   encryptedSecrets,
   eq,
-  experiments,
   generatedReports,
   keywords,
   opportunities,
@@ -29,15 +28,12 @@ import {
 } from '@signal/db';
 import {
   assertSafeOutboundUrl,
-  type EngineId,
-  type PageAuditResult,
   type TenantContext,
-  type VisibilityObservation,
 } from '@signal/contracts';
+import { BudgetExceededError, type DurableJobQueue } from '@signal/jobs';
 import {
   analyzeServerLogs,
   auditHtmlDocument,
-  classifyKeywordIntent,
   computeContentGaps,
   crawlLiveUrl,
   DataForSeoClient,
@@ -52,15 +48,14 @@ import {
   SearchProviderUnavailableError,
 } from '@signal/search-infra';
 import {
-  generateOpportunitiesFromEvidence,
   runAdaptiveVsFixedBenchmark,
   evaluateFactualFidelity,
 } from '@signal/intelligence';
 import {
   buildCsvExport,
   buildWhiteLabelHtmlReport,
+  buildWhiteLabelPdfReport,
   EXECUTABLE_WORKFORCE,
-  executeSpecialistTask,
   publishViaConnector,
   rollbackViaConnector,
   type ConnectorKind,
@@ -69,10 +64,19 @@ import {
 } from '@signal/content-execution';
 import { requirePermission } from './auth.js';
 import { persistAudit, resolveProviderKeys } from './job-runtime.js';
+import { runMeteredOperation } from './metered-execution.js';
+import { testProviderConnection } from './integration-tester.js';
+import {
+  executeWorkforceOrchestration,
+  generateSubstantiveContentDraft,
+  synthesizeAndPersistOpportunities,
+} from './workforce-runtime.js';
 
 export interface CompletionRouteDeps {
   db: SignalDb;
+  queue: DurableJobQueue;
   masterKey: string;
+  fetchImpl?: typeof fetch;
   recordAudit: (
     ctx: TenantContext,
     action: string,
@@ -98,8 +102,29 @@ const ALL_INTEGRATIONS = [
   { provider: 'webhook', name: 'Authenticated CMS Webhook', category: 'publishing', keyName: 'signing_secret', howTo: 'Store a shared HMAC-SHA256 signing secret for verified CMS webhook publishing.' },
 ] as const;
 
+const METERED_COSTS = {
+  research_keywords: 10,
+  research_serp: 15,
+  research_domain: 15,
+  research_backlinks: 15,
+  lighthouse_audit: 2,
+} as const;
+
+function mapMeteredError(err: unknown): { code: number; body: Record<string, unknown> } | null {
+  if (err instanceof BudgetExceededError) {
+    return { code: 402, body: { code: 'BUDGET_EXCEEDED', error: err.message } };
+  }
+  if (err instanceof SearchProviderUnavailableError) {
+    return { code: 424, body: { code: err.code, error: err.message, remediation: err.remediation } };
+  }
+  if (err instanceof Error && err.message.startsWith('DUPLICATE_IN_FLIGHT')) {
+    return { code: 409, body: { code: 'DUPLICATE_IN_FLIGHT', error: err.message } };
+  }
+  return null;
+}
+
 export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionRouteDeps): void {
-  const { db, masterKey, recordAudit } = deps;
+  const { db, queue, masterKey, fetchImpl, recordAudit } = deps;
 
   async function getScopedProject(tenantId: string, projectId: string) {
     const [proj] = await db
@@ -128,7 +153,7 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     }
   }
 
-  // 1. Integration Centre status across all 13 providers
+  // 1. Integration Centre status, live connection test, and credential revocation
   app.get('/api/integrations/status', async (req) => {
     requirePermission(req, 'workspace:read');
     const stored = await db
@@ -154,62 +179,109 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     };
   });
 
-  // 2. Search Intelligence: DataForSEO Keyword Explorer, SERP, Domain Explorer, Backlinks & Content Gaps
+  app.post('/api/integrations/:provider/test', async (req, reply) => {
+    requirePermission(req, 'integrations:manage');
+    const { provider } = req.params as { provider: string };
+    const body = (req.body ?? {}) as { endpointUrl?: string };
+    const meta = ALL_INTEGRATIONS.find((i) => i.provider === provider);
+    if (!meta) return reply.code(400).send({ error: `Unknown integration provider: ${provider}` });
+    const credential =
+      (await resolveSecretValue(req.tenantCtx.tenantId, provider, meta.keyName)) ??
+      (await resolveSecretValue(req.tenantCtx.tenantId, provider, 'api_key'));
+    const result = await testProviderConnection({
+      provider,
+      credential,
+      endpointUrl: body.endpointUrl,
+      fetchImpl,
+    });
+    await recordAudit(req.tenantCtx, 'integration.tested', 'integration', provider, { ok: result.ok, status: result.status });
+    return result;
+  });
+
+  app.delete('/api/secrets/:provider/:keyName', async (req) => {
+    requirePermission(req, 'integrations:manage');
+    const { provider, keyName } = req.params as { provider: string; keyName: string };
+    await db
+      .delete(encryptedSecrets)
+      .where(
+        and(
+          eq(encryptedSecrets.tenantId, req.tenantCtx.tenantId),
+          eq(encryptedSecrets.provider, provider),
+          eq(encryptedSecrets.keyName, keyName),
+        ),
+      );
+    await recordAudit(req.tenantCtx, 'secret.revoked', 'encrypted_secret', `${provider}:${keyName}`);
+    return { revoked: true, provider, keyName };
+  });
+
+  // 2. Search Intelligence: ALL paid DataForSEO operations routed through atomic budget reservation + idempotency
   app.post('/api/projects/:projectId/research/keywords', async (req, reply) => {
     requirePermission(req, 'research:run');
     const { projectId } = req.params as { projectId: string };
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
 
-    const body = req.body as { seed?: string; limit?: number };
-    if (!body?.seed?.trim()) return reply.code(400).send({ error: 'seed keyword is required' });
+    const body = req.body as { seed?: string; limit?: number; idempotencyKey?: string };
+    const seed = body?.seed?.trim().slice(0, 160) ?? '';
+    if (!seed) return reply.code(400).send({ error: 'seed keyword is required' });
+    const limit = Math.max(1, Math.min(50, Number(body?.limit ?? 25)));
 
     const keys = await resolveProviderKeys(db, masterKey, req.tenantCtx.tenantId);
     try {
-      const client = new DataForSeoClient(keys.dataforseo);
-      const res = await client.exploreKeywords({
-        seeds: [body.seed.trim()],
-        market: project.market,
-        language: project.language,
-        brandAliases: project.brandAliases,
-        limit: body.limit ?? 25,
-      });
-
-      let inserted = 0;
-      for (const kw of res.keywords) {
-        const id = `kw_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
-        const r = await db
-          .insert(keywords)
-          .values({
-            id,
-            tenantId: req.tenantCtx.tenantId,
-            projectId,
-            term: kw.term,
-            cluster: body.seed.trim(),
-            intent: kw.intent,
+      const metered = await runMeteredOperation({
+        queue,
+        tenantId: req.tenantCtx.tenantId,
+        projectId,
+        operationType: 'research_keywords',
+        idempotencyKey: body.idempotencyKey,
+        payload: { seed, limit, market: project.market },
+        estimatedCostCents: METERED_COSTS.research_keywords,
+        execute: async () => {
+          const client = new DataForSeoClient(keys.dataforseo, { fetchImpl });
+          const res = await client.exploreKeywords({
+            seeds: [seed],
             market: project.market,
-            monthlyVolume: kw.monthlyVolume,
-            difficulty: kw.difficulty,
-            cpcPence: kw.cpcPence,
-            source: 'dataforseo',
-            dataOrigin: 'live_observed',
-          })
-          .onConflictDoNothing()
-          .returning();
-        if (r.length > 0) inserted += 1;
-      }
+            language: project.language,
+            brandAliases: project.brandAliases,
+            limit,
+          });
+          let inserted = 0;
+          for (const kw of res.keywords) {
+            const id = `kw_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+            const r = await db
+              .insert(keywords)
+              .values({
+                id,
+                tenantId: req.tenantCtx.tenantId,
+                projectId,
+                term: kw.term,
+                cluster: seed,
+                intent: kw.intent,
+                market: project.market,
+                monthlyVolume: kw.monthlyVolume,
+                difficulty: kw.difficulty,
+                cpcPence: kw.cpcPence,
+                source: 'dataforseo',
+                dataOrigin: 'live_observed',
+              })
+              .onConflictDoNothing()
+              .returning();
+            if (r.length > 0) inserted += 1;
+          }
+          return { data: { keywords: res.keywords, inserted, costCents: res.costCents }, actualCostCents: res.costCents };
+        },
+      });
 
       await recordAudit(req.tenantCtx, 'research.keywords', 'project', projectId, {
-        seed: body.seed,
-        found: res.keywords.length,
-        inserted,
-        costCents: res.costCents,
+        seed,
+        jobId: metered.jobId,
+        deduplicated: metered.deduplicated,
+        costCents: metered.actualCostCents,
       });
-      return { keywords: res.keywords, inserted, costCents: res.costCents };
+      return { ...metered.data, jobId: metered.jobId, deduplicated: metered.deduplicated };
     } catch (err) {
-      if (err instanceof SearchProviderUnavailableError) {
-        return reply.code(424).send({ code: err.code, error: err.message, remediation: err.remediation });
-      }
+      const mapped = mapMeteredError(err);
+      if (mapped) return reply.code(mapped.code).send(mapped.body);
       throw err;
     }
   });
@@ -220,41 +292,52 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
 
-    const body = req.body as { term?: string; engine?: 'google' | 'bing' };
-    if (!body?.term?.trim()) return reply.code(400).send({ error: 'term is required' });
+    const body = req.body as { term?: string; engine?: 'google' | 'bing'; idempotencyKey?: string };
+    const term = body?.term?.trim().slice(0, 160) ?? '';
+    if (!term) return reply.code(400).send({ error: 'term is required' });
+    const engine = body.engine === 'bing' ? 'bing' : 'google';
 
     const keys = await resolveProviderKeys(db, masterKey, req.tenantCtx.tenantId);
     try {
-      const client = new DataForSeoClient(keys.dataforseo);
-      const serp = await client.analyzeSerp({
-        term: body.term.trim(),
-        market: project.market,
-        language: project.language,
-        brandDomains: [project.primaryDomain, ...project.additionalDomains],
-        engine: body.engine ?? 'google',
-      });
-
-      const snapId = `rs_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
-      await db.insert(rankSnapshots).values({
-        id: snapId,
+      const metered = await runMeteredOperation({
+        queue,
         tenantId: req.tenantCtx.tenantId,
         projectId,
-        term: serp.term,
-        engine: body.engine === 'bing' ? 'bing_organic' : 'google_organic',
-        market: serp.market,
-        rank: serp.brandRank,
-        rankedUrl: serp.brandUrl,
-        aiOverviewPresent: serp.aiOverviewPresent,
-        serpFeatures: serp.serpFeatures,
-        topResults: serp.organicResults as unknown as Array<Record<string, unknown>>,
-        dataOrigin: 'live_observed',
+        operationType: 'research_serp',
+        idempotencyKey: body.idempotencyKey,
+        payload: { term, engine, market: project.market },
+        estimatedCostCents: METERED_COSTS.research_serp,
+        execute: async () => {
+          const client = new DataForSeoClient(keys.dataforseo, { fetchImpl });
+          const serp = await client.analyzeSerp({
+            term,
+            market: project.market,
+            language: project.language,
+            brandDomains: [project.primaryDomain, ...project.additionalDomains],
+            engine,
+          });
+          const snapId = `rs_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+          await db.insert(rankSnapshots).values({
+            id: snapId,
+            tenantId: req.tenantCtx.tenantId,
+            projectId,
+            term: serp.term,
+            engine: engine === 'bing' ? 'bing_organic' : 'google_organic',
+            market: serp.market,
+            rank: serp.brandRank,
+            rankedUrl: serp.brandUrl,
+            aiOverviewPresent: serp.aiOverviewPresent,
+            serpFeatures: serp.serpFeatures,
+            topResults: serp.organicResults as unknown as Array<Record<string, unknown>>,
+            dataOrigin: 'live_observed',
+          });
+          return { data: { snapshotId: snapId, serp }, actualCostCents: serp.costCents };
+        },
       });
-
-      return { snapshotId: snapId, serp };
+      return { ...metered.data, jobId: metered.jobId, deduplicated: metered.deduplicated };
     } catch (err) {
-      if (err instanceof SearchProviderUnavailableError) {
-        return reply.code(424).send({ code: err.code, error: err.message, remediation: err.remediation });
-      }
+      const mapped = mapMeteredError(err);
+      if (mapped) return reply.code(mapped.code).send(mapped.body);
       throw err;
     }
   });
@@ -265,21 +348,32 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
 
-    const body = req.body as { domain?: string };
-    const targetDomain = body?.domain?.trim() || project.primaryDomain;
+    const body = req.body as { domain?: string; idempotencyKey?: string };
+    const targetDomain = (body?.domain?.trim() || project.primaryDomain).slice(0, 160).toLowerCase();
     const keys = await resolveProviderKeys(db, masterKey, req.tenantCtx.tenantId);
     try {
-      const client = new DataForSeoClient(keys.dataforseo);
-      const result = await client.exploreDomain({
-        domain: targetDomain,
-        market: project.market,
-        language: project.language,
+      const metered = await runMeteredOperation({
+        queue,
+        tenantId: req.tenantCtx.tenantId,
+        projectId,
+        operationType: 'research_domain',
+        idempotencyKey: body?.idempotencyKey,
+        payload: { domain: targetDomain, market: project.market },
+        estimatedCostCents: METERED_COSTS.research_domain,
+        execute: async () => {
+          const client = new DataForSeoClient(keys.dataforseo, { fetchImpl });
+          const result = await client.exploreDomain({
+            domain: targetDomain,
+            market: project.market,
+            language: project.language,
+          });
+          return { data: { domainExplorer: result }, actualCostCents: result.costCents };
+        },
       });
-      return { domainExplorer: result };
+      return { ...metered.data, jobId: metered.jobId, deduplicated: metered.deduplicated };
     } catch (err) {
-      if (err instanceof SearchProviderUnavailableError) {
-        return reply.code(424).send({ code: err.code, error: err.message, remediation: err.remediation });
-      }
+      const mapped = mapMeteredError(err);
+      if (mapped) return reply.code(mapped.code).send(mapped.body);
       throw err;
     }
   });
@@ -290,32 +384,44 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
 
-    const body = req.body as { domain?: string; limit?: number };
-    const targetDomain = body?.domain?.trim() || project.primaryDomain;
+    const body = req.body as { domain?: string; limit?: number; idempotencyKey?: string };
+    const targetDomain = (body?.domain?.trim() || project.primaryDomain).slice(0, 160).toLowerCase();
+    const limit = Math.max(1, Math.min(50, Number(body?.limit ?? 30)));
     const keys = await resolveProviderKeys(db, masterKey, req.tenantCtx.tenantId);
     try {
-      const client = new DataForSeoClient(keys.dataforseo);
-      const res = await client.fetchBacklinks({ domain: targetDomain, limit: body?.limit ?? 30 });
-      for (const b of res.backlinks) {
-        await db.insert(backlinks).values({
-          id: `bl_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
-          tenantId: req.tenantCtx.tenantId,
-          projectId,
-          sourceDomain: b.sourceDomain,
-          sourceUrl: b.sourceUrl,
-          targetUrl: b.targetUrl,
-          anchorText: b.anchorText,
-          domainRank: b.domainRank,
-          isDofollow: b.isDofollow,
-          isLost: b.isLost,
-          dataOrigin: 'live_observed',
-        });
-      }
-      return { backlinks: res.backlinks, costCents: res.costCents };
+      const metered = await runMeteredOperation({
+        queue,
+        tenantId: req.tenantCtx.tenantId,
+        projectId,
+        operationType: 'research_backlinks',
+        idempotencyKey: body?.idempotencyKey,
+        payload: { domain: targetDomain, limit },
+        estimatedCostCents: METERED_COSTS.research_backlinks,
+        execute: async () => {
+          const client = new DataForSeoClient(keys.dataforseo, { fetchImpl });
+          const res = await client.fetchBacklinks({ domain: targetDomain, limit });
+          for (const b of res.backlinks) {
+            await db.insert(backlinks).values({
+              id: `bl_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+              tenantId: req.tenantCtx.tenantId,
+              projectId,
+              sourceDomain: b.sourceDomain,
+              sourceUrl: b.sourceUrl,
+              targetUrl: b.targetUrl,
+              anchorText: b.anchorText,
+              domainRank: b.domainRank,
+              isDofollow: b.isDofollow,
+              isLost: b.isLost,
+              dataOrigin: 'live_observed',
+            });
+          }
+          return { data: { backlinks: res.backlinks, costCents: res.costCents }, actualCostCents: res.costCents };
+        },
+      });
+      return { ...metered.data, jobId: metered.jobId, deduplicated: metered.deduplicated };
     } catch (err) {
-      if (err instanceof SearchProviderUnavailableError) {
-        return reply.code(424).send({ code: err.code, error: err.message, remediation: err.remediation });
-      }
+      const mapped = mapMeteredError(err);
+      if (mapped) return reply.code(mapped.code).send(mapped.body);
       throw err;
     }
   });
@@ -354,7 +460,7 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     return { rankSnapshots: snaps, backlinks: blRows, contentGaps };
   });
 
-  // 3. RFC-4180 CSV Import (Keywords or Backlinks — keeps unknowns strictly NULL)
+  // 3. RFC-4180 CSV Import (Keywords or Backlinks — keeps unknowns strictly NULL, bounded to 500 rows / 512 KB)
   app.post('/api/projects/:projectId/import/csv', async (req, reply) => {
     requirePermission(req, 'research:run');
     const { projectId } = req.params as { projectId: string };
@@ -365,9 +471,12 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     if (!body?.csv?.trim() || (body.kind !== 'keywords' && body.kind !== 'backlinks')) {
       return reply.code(400).send({ error: 'kind ("keywords" | "backlinks") and csv are required' });
     }
+    if (body.csv.length > 512_000) {
+      return reply.code(413).send({ error: 'CSV payload exceeds maximum 512 KB per import batch' });
+    }
 
     if (body.kind === 'keywords') {
-      const parsed = importKeywordsFromCsv(body.csv, project.brandAliases);
+      const parsed = importKeywordsFromCsv(body.csv, project.brandAliases).slice(0, 500);
       let imported = 0;
       for (const k of parsed) {
         const r = await db
@@ -396,7 +505,7 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
       return reply.code(201).send({ kind: 'keywords', parsed: parsed.length, imported });
     }
 
-    const parsedBl = importBacklinksFromCsv(body.csv);
+    const parsedBl = importBacklinksFromCsv(body.csv).slice(0, 500);
     for (const b of parsedBl) {
       await db.insert(backlinks).values({
         id: `bl_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
@@ -437,22 +546,22 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     try {
       if (body?.provider === 'gsc') {
         const token = (await resolveSecretValue(req.tenantCtx.tenantId, 'gsc', 'oauth_token')) ?? (await resolveSecretValue(req.tenantCtx.tenantId, 'gsc', 'api_key'));
-        const rows = await fetchGoogleSearchConsoleQueries({ accessToken: token, siteUrl, startDate, endDate });
+        const rows = await fetchGoogleSearchConsoleQueries({ accessToken: token, siteUrl, startDate, endDate, fetchImpl });
         return { provider: 'gsc', rows };
       }
       if (body?.provider === 'ga4') {
         const token = (await resolveSecretValue(req.tenantCtx.tenantId, 'ga4', 'oauth_token')) ?? (await resolveSecretValue(req.tenantCtx.tenantId, 'ga4', 'api_key'));
-        const rows = await fetchGa4SearchTraffic({ accessToken: token, propertyId: body.propertyId ?? '', startDate, endDate });
+        const rows = await fetchGa4SearchTraffic({ accessToken: token, propertyId: body.propertyId ?? '', startDate, endDate, fetchImpl });
         return { provider: 'ga4', rows };
       }
       if (body?.provider === 'bing_webmaster') {
         const apiKey = await resolveSecretValue(req.tenantCtx.tenantId, 'bing_webmaster', 'api_key');
-        const rows = await fetchBingWebmasterQueries({ apiKey, siteUrl });
+        const rows = await fetchBingWebmasterQueries({ apiKey, siteUrl, fetchImpl });
         return { provider: 'bing_webmaster', rows };
       }
       if (body?.provider === 'gbp') {
         const token = (await resolveSecretValue(req.tenantCtx.tenantId, 'gbp', 'oauth_token')) ?? (await resolveSecretValue(req.tenantCtx.tenantId, 'gbp', 'api_key'));
-        const metrics = await fetchGoogleBusinessProfileMetrics({ accessToken: token, locationId: body.locationId ?? '' });
+        const metrics = await fetchGoogleBusinessProfileMetrics({ accessToken: token, locationId: body.locationId ?? '', fetchImpl });
         return { provider: 'gbp', metrics };
       }
       return reply.code(400).send({ error: 'provider must be gsc, ga4, bing_webmaster, or gbp' });
@@ -464,7 +573,7 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     }
   });
 
-  // 5. Website Intelligence: Multi-Page Crawl Runs, Lighthouse, Continuous Crawler Log Ingestion
+  // 5. Website Intelligence: Multi-Page Crawl Runs (with historical diff), Metered Lighthouse, Continuous Crawler Logs
   app.get('/api/projects/:projectId/crawls', async (req, reply) => {
     requirePermission(req, 'workspace:read');
     const { projectId } = req.params as { projectId: string };
@@ -477,7 +586,18 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
       .where(and(eq(crawlRuns.tenantId, req.tenantCtx.tenantId), eq(crawlRuns.projectId, projectId)))
       .orderBy(desc(crawlRuns.startedAt))
       .limit(20);
-    return { crawls: runs };
+
+    let diffFromPrevious: { resolvedIssueCodes: string[]; newIssueCodes: string[]; readinessDelta: number } | null = null;
+    if (runs.length >= 2) {
+      const latestCodes = new Set(((runs[0]!.groupedIssues as Array<{ code?: string }>) ?? []).map((i) => String(i.code ?? '')));
+      const prevCodes = new Set(((runs[1]!.groupedIssues as Array<{ code?: string }>) ?? []).map((i) => String(i.code ?? '')));
+      diffFromPrevious = {
+        resolvedIssueCodes: Array.from(prevCodes).filter((c) => c && !latestCodes.has(c)),
+        newIssueCodes: Array.from(latestCodes).filter((c) => c && !prevCodes.has(c)),
+        readinessDelta: Math.round((runs[0]!.avgReadinessScore - runs[1]!.avgReadinessScore) * 10) / 10,
+      };
+    }
+    return { crawls: runs, diffFromPrevious };
   });
 
   app.post('/api/projects/:projectId/crawls', async (req, reply) => {
@@ -488,7 +608,7 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
 
     const body = req.body as { seedUrl?: string; maxPages?: number };
     const seedUrl = assertSafeOutboundUrl(body?.seedUrl?.trim() || `https://${project.primaryDomain}/`);
-    const maxPages = Math.max(1, Math.min(30, Number(body?.maxPages ?? 12)));
+    const maxPages = Math.max(1, Math.min(25, Number(body?.maxPages ?? 12)));
 
     // Load previous content hashes for incremental change detection
     const priorAudits = await db
@@ -529,11 +649,14 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
       });
     }
 
+    const autoOpps = await synthesizeAndPersistOpportunities(db, req.tenantCtx.tenantId, projectId).catch(() => []);
+
     await recordAudit(req.tenantCtx, 'crawl.completed', 'crawl_run', runId, {
       pagesCrawled: crawl.pagesCrawled,
       groupedIssues: crawl.groupedIssues.length,
+      autoOpportunities: autoOpps.length,
     });
-    return reply.code(201).send({ crawl: savedRun, pages: crawl.pages.length });
+    return reply.code(201).send({ crawl: savedRun, pages: crawl.pages.length, opportunitiesGenerated: autoOpps.length });
   });
 
   app.post('/api/projects/:projectId/audits/lighthouse', async (req, reply) => {
@@ -542,16 +665,28 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
 
-    const body = req.body as { url?: string; strategy?: 'mobile' | 'desktop' };
+    const body = req.body as { url?: string; strategy?: 'mobile' | 'desktop'; idempotencyKey?: string };
     const safeUrl = assertSafeOutboundUrl(body?.url?.trim() || `https://${project.primaryDomain}/`);
+    const strategy = body?.strategy === 'desktop' ? 'desktop' : 'mobile';
     const googleKey = await resolveSecretValue(req.tenantCtx.tenantId, 'google', 'api_key');
     try {
-      const lighthouse = await fetchLighthouseMetrics({ url: safeUrl, apiKey: googleKey, strategy: body?.strategy ?? 'mobile' });
-      return { lighthouse };
+      const metered = await runMeteredOperation({
+        queue,
+        tenantId: req.tenantCtx.tenantId,
+        projectId,
+        operationType: 'lighthouse_audit',
+        idempotencyKey: body?.idempotencyKey,
+        payload: { url: safeUrl, strategy },
+        estimatedCostCents: METERED_COSTS.lighthouse_audit,
+        execute: async () => {
+          const lighthouse = await fetchLighthouseMetrics({ url: safeUrl, apiKey: googleKey, strategy, fetchImpl });
+          return { data: { lighthouse }, actualCostCents: 0 };
+        },
+      });
+      return { ...metered.data, jobId: metered.jobId, deduplicated: metered.deduplicated };
     } catch (err) {
-      if (err instanceof SearchProviderUnavailableError) {
-        return reply.code(424).send({ code: err.code, error: err.message, remediation: err.remediation });
-      }
+      const mapped = mapMeteredError(err);
+      if (mapped) return reply.code(mapped.code).send(mapped.body);
       throw err;
     }
   });
@@ -564,6 +699,9 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
 
     const body = req.body as { rawLogs?: string };
     if (!body?.rawLogs?.trim()) return reply.code(400).send({ error: 'rawLogs is required' });
+    if (body.rawLogs.length > 512_000) {
+      return reply.code(413).send({ error: 'Log payload exceeds maximum 512 KB per ingest request' });
+    }
     const summary = analyzeServerLogs(body.rawLogs);
 
     // Persist aggregated bot & referral events for historical monitoring
@@ -661,120 +799,95 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     return { deleted: true };
   });
 
-  // 7. Automatic Opportunity Generation from real project evidence
+  // 7. Automatic Opportunity Generation & Lifecycle Management
   app.post('/api/projects/:projectId/opportunities/generate', async (req, reply) => {
     requirePermission(req, 'research:run');
     const { projectId } = req.params as { projectId: string };
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
 
-    const [auditRows, crawlRows, kwRows, obsRows] = await Promise.all([
-      db.select().from(pageAudits).where(and(eq(pageAudits.tenantId, req.tenantCtx.tenantId), eq(pageAudits.projectId, projectId))).orderBy(desc(pageAudits.fetchedAt)).limit(30),
-      db.select().from(crawlRuns).where(and(eq(crawlRuns.tenantId, req.tenantCtx.tenantId), eq(crawlRuns.projectId, projectId))).orderBy(desc(crawlRuns.startedAt)).limit(1),
-      db.select().from(keywords).where(and(eq(keywords.tenantId, req.tenantCtx.tenantId), eq(keywords.projectId, projectId))),
-      db.select().from(visibilityObservations).where(and(eq(visibilityObservations.tenantId, req.tenantCtx.tenantId), eq(visibilityObservations.projectId, projectId))).orderBy(desc(visibilityObservations.observedAt)).limit(60),
-    ]);
-
-    const mappedAudits: PageAuditResult[] = auditRows.map((a) => ({
-      url: a.url,
-      finalUrl: a.finalUrl,
-      statusCode: a.statusCode,
-      contentHash: a.contentHash,
-      fetchedAt: a.fetchedAt.toISOString(),
-      responseTimeMs: a.responseTimeMs,
-      dataOrigin: a.dataOrigin as PageAuditResult['dataOrigin'],
-      title: a.title,
-      metaDescription: a.metaDescription,
-      canonicalUrl: a.canonicalUrl,
-      metaRobots: a.metaRobots,
-      h1s: [],
-      wordCount: a.wordCount,
-      internalLinksCount: a.internalLinksJson.length,
-      externalLinksCount: 0,
-      imagesWithoutAlt: a.imagesWithoutAlt,
-      structuredDataTypes: a.structuredDataTypes,
-      defects: a.defects as unknown as PageAuditResult['defects'],
-      readinessScore: a.readinessScore,
-    }));
-
-    const mappedObs: VisibilityObservation[] = obsRows.map((o) => ({
-      id: o.id,
-      projectId: o.projectId,
-      query: o.query,
-      engine: o.engine as EngineId,
-      collectionMethod: o.collectionMethod as VisibilityObservation['collectionMethod'],
-      providerVersion: o.providerVersion,
-      market: o.market,
-      language: o.language,
-      dataOrigin: o.dataOrigin as VisibilityObservation['dataOrigin'],
-      observedAt: o.observedAt.toISOString(),
-      rawResponseText: o.rawResponseText,
-      brandDetection: o.brandDetection as unknown as VisibilityObservation['brandDetection'],
-      citations: o.citations as unknown as VisibilityObservation['citations'],
-      costCents: o.costCents,
-      tokensIn: o.tokensIn,
-      tokensOut: o.tokensOut,
-    }));
-
-    const latestCrawl = crawlRows[0];
-    const generated = generateOpportunitiesFromEvidence({
-      projectId,
-      primaryDomain: project.primaryDomain,
-      audits: mappedAudits,
-      latestCrawl: latestCrawl
-        ? {
-            robots: latestCrawl.robotsSummary as never,
-            groupedIssues: latestCrawl.groupedIssues as never,
-            orphanUrls: latestCrawl.orphanUrls,
-          }
-        : null,
-      keywords: kwRows.map((k) => ({
-        term: k.term,
-        monthlyVolume: k.monthlyVolume,
-        currentRank: k.currentRank,
-        targetUrl: k.targetUrl,
-        aiOverviewPresent: k.aiOverviewPresent,
-      })),
-      observations: mappedObs,
-    });
-
-    const saved = [];
-    for (const op of generated) {
-      const [row] = await db
-        .insert(opportunities)
-        .values({
-          id: op.id,
-          tenantId: req.tenantCtx.tenantId,
-          projectId,
-          title: op.title,
-          summary: op.summary,
-          category: op.category,
-          priorityScore: op.priorityScore,
-          estimatedMonthlyValueCents: op.estimatedMonthlyValueCents,
-          evidenceStrength: op.evidenceStrength,
-          confidence: op.confidence,
-          estimatedCostCents: op.estimatedCostCents,
-          effortLevel: op.effortLevel,
-          riskLevel: op.riskLevel,
-          targetUrl: op.targetUrl,
-          targetQuery: op.targetQuery,
-          linkedDiagnosisStage: op.linkedDiagnosisStage,
-          affectedPages: op.affectedPages,
-          proposedSolution: op.proposedSolution,
-          successCriteria: op.successCriteria,
-          evidenceRefs: op.evidenceRefs,
-          status: 'open',
-          dataOrigin: op.dataOrigin,
-        })
-        .returning();
-      if (row) saved.push(row);
-    }
-
+    const saved = await synthesizeAndPersistOpportunities(db, req.tenantCtx.tenantId, projectId);
     await recordAudit(req.tenantCtx, 'opportunities.generated', 'project', projectId, { count: saved.length });
     return reply.code(201).send({ generated: saved });
   });
 
-  // 8. Content Studio Update (version bump + Factual Fidelity Gate + version-bound approval)
+  app.patch('/api/projects/:projectId/opportunities/:opportunityId', async (req, reply) => {
+    requirePermission(req, 'research:run');
+    const { projectId, opportunityId } = req.params as { projectId: string; opportunityId: string };
+    const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+
+    const [existing] = await db
+      .select()
+      .from(opportunities)
+      .where(and(eq(opportunities.id, opportunityId), eq(opportunities.projectId, projectId), eq(opportunities.tenantId, req.tenantCtx.tenantId)));
+    if (!existing) return reply.code(404).send({ error: 'Opportunity not found' });
+
+    const body = (req.body ?? {}) as {
+      status?: 'open' | 'in_progress' | 'approved' | 'implemented' | 'verified' | 'dismissed';
+      priorityScore?: number;
+      assignedTo?: string;
+      outcomeNote?: string;
+    };
+    const allowedStatuses = new Set(['open', 'in_progress', 'approved', 'implemented', 'verified', 'dismissed']);
+    const nextStatus = body.status && allowedStatuses.has(body.status) ? body.status : existing.status;
+    const nextPriority =
+      typeof body.priorityScore === 'number' && Number.isFinite(body.priorityScore)
+        ? Math.max(0, Math.min(100, body.priorityScore))
+        : existing.priorityScore;
+
+    const existingRefs = Array.isArray(existing.evidenceRefs) ? existing.evidenceRefs : [];
+    const extraRefs: Array<{ type: string; ref: string; detail: string }> = [];
+    if (body.assignedTo?.trim()) {
+      extraRefs.push({
+        type: 'assignment',
+        ref: body.assignedTo.trim(),
+        detail: `Assigned by ${req.tenantCtx.userId} at ${new Date().toISOString()}`,
+      });
+    }
+    if (body.outcomeNote?.trim()) {
+      extraRefs.push({
+        type: 'outcome_note',
+        ref: req.tenantCtx.userId,
+        detail: body.outcomeNote.trim().slice(0, 500),
+      });
+    }
+
+    const [updated] = await db
+      .update(opportunities)
+      .set({
+        status: nextStatus,
+        priorityScore: nextPriority,
+        evidenceRefs: extraRefs.length ? [...existingRefs, ...extraRefs] : existingRefs,
+      })
+      .where(eq(opportunities.id, opportunityId))
+      .returning();
+
+    await recordAudit(req.tenantCtx, 'opportunity.updated', 'opportunity', opportunityId, {
+      status: nextStatus,
+      assignedTo: body.assignedTo,
+    });
+    return { opportunity: updated };
+  });
+
+  // 8. Substantive Evidence-Led Content Brief Generator & Content Studio Update
+  app.post('/api/projects/:projectId/content/generate-brief', async (req, reply) => {
+    requirePermission(req, 'content:write');
+    const { projectId } = req.params as { projectId: string };
+    const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+
+    const body = (req.body ?? {}) as { targetQuery?: string; targetUrl?: string; opportunityId?: string };
+    const draft = await generateSubstantiveContentDraft({
+      db,
+      tenantId: req.tenantCtx.tenantId,
+      projectId,
+      targetQuery: body.targetQuery,
+      targetUrl: body.targetUrl,
+      opportunityId: body.opportunityId,
+    });
+    return { draft };
+  });
   app.patch('/api/projects/:projectId/content/:documentId', async (req, reply) => {
     requirePermission(req, 'content:write');
     const { projectId, documentId } = req.params as { projectId: string; documentId: string };
@@ -908,6 +1021,13 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
       .where(and(eq(contentDocuments.id, appr.entityId), eq(contentDocuments.tenantId, req.tenantCtx.tenantId)));
     if (!doc) return reply.code(404).send({ error: 'Content document not found' });
 
+    if (appr.contentVersion != null && doc.version !== appr.contentVersion) {
+      return reply.code(409).send({
+        code: 'STALE_APPROVAL',
+        error: `Approval is bound to version v${appr.contentVersion}, but document is now at v${doc.version}. Re-submit for approval before publishing.`,
+      });
+    }
+
     const [project] = await db.select().from(projects).where(eq(projects.id, doc.projectId));
     const secretProvider = conn.kind === 'github_pr' ? 'github' : conn.kind;
     const secretKeyName = conn.kind === 'webhook' ? 'signing_secret' : 'api_key';
@@ -927,6 +1047,7 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
         documentVersion: doc.version,
         approvedContentVersion: appr.contentVersion,
         approvalStatus: appr.status === 'approved' || appr.status === 'executed' ? 'approved' : appr.status,
+        fetchImpl,
       });
 
       await db
@@ -984,6 +1105,7 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
         credential,
         rollbackMetadata: ext.rollbackMetadata,
         previousMarkdown: doc?.previousBodyMarkdown ?? '',
+        fetchImpl,
       });
 
       await db.update(approvals).set({ status: 'rolled_back', decidedAt: new Date() }).where(eq(approvals.id, approvalId));
@@ -1000,7 +1122,7 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     }
   });
 
-  // 10. Executable AI Workforce (Central Assistant + 6 Specialists) & Adaptive Benchmark
+  // 10. Real Executable AI Workforce Orchestrator (Central Assistant + 6 Specialists)
   app.get('/api/projects/:projectId/automation/tasks', async (req, reply) => {
     requirePermission(req, 'workspace:read');
     const { projectId } = req.params as { projectId: string };
@@ -1022,112 +1144,66 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
 
-    const body = req.body as { agentId?: SpecialistAgentId; prompt?: string; title?: string };
+    const body = req.body as { agentId?: SpecialistAgentId; prompt?: string; title?: string; opportunityId?: string };
     if (!body?.agentId || !body?.prompt?.trim()) {
       return reply.code(400).send({ error: 'agentId and prompt are required' });
     }
 
-    const [kwRows, auditRows, crawlRows, obsRows, oppRows, revRows] = await Promise.all([
-      db.select().from(keywords).where(and(eq(keywords.tenantId, req.tenantCtx.tenantId), eq(keywords.projectId, projectId))),
-      db.select().from(pageAudits).where(and(eq(pageAudits.tenantId, req.tenantCtx.tenantId), eq(pageAudits.projectId, projectId))),
-      db.select().from(crawlRuns).where(and(eq(crawlRuns.tenantId, req.tenantCtx.tenantId), eq(crawlRuns.projectId, projectId))).orderBy(desc(crawlRuns.startedAt)).limit(1),
-      db.select().from(visibilityObservations).where(and(eq(visibilityObservations.tenantId, req.tenantCtx.tenantId), eq(visibilityObservations.projectId, projectId))),
-      db.select().from(opportunities).where(and(eq(opportunities.tenantId, req.tenantCtx.tenantId), eq(opportunities.projectId, projectId))).orderBy(desc(opportunities.priorityScore)),
-      db.select().from(revenueEvents).where(and(eq(revenueEvents.tenantId, req.tenantCtx.tenantId), eq(revenueEvents.projectId, projectId))),
-    ]);
-
-    const citedCount = obsRows.filter((o) => o.cited).length;
-    const displacing = new Set<string>();
-    const missingQueries: string[] = [];
-    for (const o of obsRows) {
-      if (!o.cited) missingQueries.push(o.query);
-      for (const c of (o.citations as Array<{ normalizedDomain?: string; belongsToBrand?: boolean }>) ?? []) {
-        if (!c.belongsToBrand && c.normalizedDomain) displacing.add(c.normalizedDomain);
-      }
-    }
-
-    const latestCrawl = crawlRows[0];
-    const robotsSummary = latestCrawl?.robotsSummary as { blockedAiCrawlers?: string[] } | null;
-    const defectCodes = Array.from(
-      new Set(
-        auditRows.flatMap((a) => ((a.defects as Array<{ code?: string }>) ?? []).map((d) => String(d.code ?? '')).filter(Boolean)),
-      ),
-    );
-
-    const exec = executeSpecialistTask({
+    const result = await executeWorkforceOrchestration({
+      db,
+      ctx: req.tenantCtx,
+      projectId,
       agentId: body.agentId,
       prompt: body.prompt.trim(),
-      context: {
-        projectName: project.name,
-        primaryDomain: project.primaryDomain,
-        keywordCount: kwRows.length,
-        strikingDistanceTerms: kwRows.filter((k) => k.currentRank !== null && k.currentRank >= 4 && k.currentRank <= 20).map((k) => k.term),
-        auditCount: auditRows.length,
-        avgReadinessScore: auditRows.length ? Math.round(auditRows.reduce((s, a) => s + a.readinessScore, 0) / auditRows.length) : 0,
-        topDefectCodes: defectCodes.slice(0, 6),
-        blockedAiCrawlers: robotsSummary?.blockedAiCrawlers ?? [],
-        observationCount: obsRows.length,
-        citationRatePct: obsRows.length ? Math.round((citedCount / obsRows.length) * 100) : 0,
-        missingCitationQueries: Array.from(new Set(missingQueries)).slice(0, 5),
-        topDisplacingDomains: Array.from(displacing).slice(0, 6),
-        opportunityCount: oppRows.length,
-        topOpportunityTitle: oppRows[0]?.title ?? null,
-        revenueTotalCents: revRows.reduce((s, r) => s + r.valueCents, 0),
-        monthlySpendCents: project.monthlySpendCents,
+      title: body.title,
+      opportunityId: body.opportunityId,
+    });
+
+    await recordAudit(req.tenantCtx, 'automation.task_executed', 'automation_task', result.task.id, {
+      agentId: result.task.agentId,
+      artifacts: result.artifacts,
+    });
+    return reply.code(201).send({
+      task: result.task,
+      execution: {
+        status: result.status,
+        summary: result.summary,
+        steps: result.steps,
+        evidence: result.evidence,
+        artifacts: result.artifacts,
       },
     });
+  });
 
-    let approvalId: string | null = null;
-    if (exec.proposedApproval) {
-      approvalId = `appr_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
-      await db.insert(approvals).values({
-        id: approvalId,
-        tenantId: req.tenantCtx.tenantId,
-        projectId,
-        entityType: exec.proposedApproval.entityType,
-        entityId: projectId,
-        title: exec.proposedApproval.title,
-        summary: exec.proposedApproval.summary,
-        status: 'pending_approval',
-        requestedBy: `agent:${exec.delegatedTo ?? exec.agentId}`,
-      });
-    }
+  app.post('/api/automation/tasks/:taskId/cancel', async (req, reply) => {
+    requirePermission(req, 'research:run');
+    const { taskId } = req.params as { taskId: string };
+    const [existing] = await db
+      .select()
+      .from(automationTasks)
+      .where(and(eq(automationTasks.id, taskId), eq(automationTasks.tenantId, req.tenantCtx.tenantId)));
+    if (!existing) return reply.code(404).send({ error: 'Automation task not found' });
 
-    const spec = EXECUTABLE_WORKFORCE.find((a) => a.id === body.agentId);
-    const [task] = await db
-      .insert(automationTasks)
-      .values({
-        id: `task_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
-        tenantId: req.tenantCtx.tenantId,
-        projectId,
-        agentId: exec.delegatedTo ?? exec.agentId,
-        title: body.title?.trim() || body.prompt.trim().slice(0, 80),
-        prompt: body.prompt.trim(),
-        status: exec.status,
-        allowedTools: [...(spec?.allowedTools ?? [])],
-        steps: exec.steps as unknown as Array<Record<string, unknown>>,
-        summary: exec.summary,
-        evidence: exec.evidence as unknown as Array<Record<string, unknown>>,
-        approvalId,
-        costCents: exec.costCents,
-        requestedBy: req.tenantCtx.userId,
-        finishedAt: new Date(),
-      })
+    const [updated] = await db
+      .update(automationTasks)
+      .set({ status: 'cancelled', finishedAt: new Date() })
+      .where(eq(automationTasks.id, taskId))
       .returning();
-
-    await recordAudit(req.tenantCtx, 'automation.task_executed', 'automation_task', task!.id, {
-      agentId: task!.agentId,
-      approvalId,
-    });
-    return reply.code(201).send({ task, execution: exec });
+    await recordAudit(req.tenantCtx, 'automation.task_cancelled', 'automation_task', taskId);
+    return { task: updated };
   });
 
   app.get('/api/intelligence/adaptive-benchmark', async (req) => {
     requirePermission(req, 'workspace:read');
-    return { benchmark: runAdaptiveVsFixedBenchmark(40) };
+    return {
+      isSyntheticBenchmark: true,
+      provenanceNotice:
+        'Controlled synthetic benchmark comparing contextual UCB1 strategy selection against a fixed-rule baseline. Live client outcomes are tracked separately via verified experiments.',
+      benchmark: runAdaptiveVsFixedBenchmark(40),
+    };
   });
 
-  // 11. White-Label Reports (HTML/PDF & CSV) & Prospect Audits
+  // 11. White-Label Reports (Binary PDF, Print HTML & RFC-4180 CSV) & Prospect Audits
   app.get('/api/projects/:projectId/reports', async (req, reply) => {
     requirePermission(req, 'workspace:read');
     const { projectId } = req.params as { projectId: string };
@@ -1159,6 +1235,14 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
       .where(and(eq(generatedReports.id, reportId), eq(generatedReports.tenantId, req.tenantCtx.tenantId)));
     if (!rep) return reply.code(404).send({ error: 'Report not found' });
 
+    if (rep.format === 'pdf') {
+      const pdfBytes = Buffer.from(rep.payloadText, 'base64');
+      return reply
+        .header('Content-Type', 'application/pdf')
+        .header('Content-Disposition', `attachment; filename="${rep.id}.pdf"`)
+        .send(pdfBytes);
+    }
+
     const ct = rep.format === 'csv' ? 'text/csv; charset=utf-8' : rep.format === 'html' ? 'text/html; charset=utf-8' : 'application/json';
     return reply
       .header('Content-Type', ct)
@@ -1172,8 +1256,8 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
 
-    const body = req.body as { format?: 'html' | 'csv'; dataset?: 'executive' | 'keywords' | 'audits' | 'visibility' | 'opportunities' | 'revenue' };
-    const format = body?.format === 'csv' ? 'csv' : 'html';
+    const body = req.body as { format?: 'html' | 'csv' | 'pdf'; dataset?: 'executive' | 'keywords' | 'audits' | 'visibility' | 'opportunities' | 'revenue' };
+    const format = body?.format === 'csv' ? 'csv' : body?.format === 'pdf' ? 'pdf' : 'html';
     const dataset = body?.dataset ?? 'executive';
 
     const [tenantRow] = await db.select().from(tenants).where(eq(tenants.id, req.tenantCtx.tenantId));
@@ -1219,8 +1303,7 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     } else {
       const citedCount = obsRows.filter((o) => o.cited).length;
       const latestCrawl = crawlRows[0];
-      title = `${project.name} — White-Label Executive Report`;
-      payloadText = buildWhiteLabelHtmlReport({
+      const reportData = {
         brand: tenantRow?.whiteLabelBrand ?? null,
         projectName: project.name,
         primaryDomain: project.primaryDomain,
@@ -1236,7 +1319,14 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
         },
         topOpportunities: oppRows.slice(0, 10),
         groupedIssues: ((latestCrawl?.groupedIssues as Array<{ code: string; severity: string; affectedCount: number; recommendation: string }>) ?? []).slice(0, 12),
-      });
+      };
+      if (format === 'pdf') {
+        title = `${project.name} — White-Label Executive Report (PDF)`;
+        payloadText = buildWhiteLabelPdfReport(reportData).toString('base64');
+      } else {
+        title = `${project.name} — White-Label Executive Report`;
+        payloadText = buildWhiteLabelHtmlReport(reportData);
+      }
     }
 
     const id = `rep_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
@@ -1256,7 +1346,8 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
 
     return reply.code(201).send({
       report: { id: saved!.id, title: saved!.title, format: saved!.format, reportType: saved!.reportType, createdAt: saved!.createdAt },
-      payloadText,
+      payloadText: format === 'pdf' ? undefined : payloadText,
+      downloadUrl: `/api/reports/${saved!.id}/download`,
     });
   });
 

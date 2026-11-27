@@ -35,6 +35,7 @@ import {
 } from '@signal/db';
 import {
   assertSafeOutboundUrl,
+  evaluateLicense,
   type EngineId,
   type TenantContext,
 } from '@signal/contracts';
@@ -51,6 +52,7 @@ import {
 import { measureExperimentOutcome } from './outcomes.js';
 import { httpError, registerAuth, requirePermission } from './auth.js';
 import { registerCompletionRoutes } from './completion-routes.js';
+import { synthesizeAndPersistOpportunities } from './workforce-runtime.js';
 import {
   analyzeServerLogs,
   auditHtmlDocument,
@@ -102,6 +104,8 @@ export interface ApiServerOptions {
   onBootstrap?: (userId: string) => Promise<void>;
   /** Shared secret for the bounded cron tick (Vercel Cron sends `Authorization: Bearer <CRON_SECRET>`). */
   cronSecret?: string;
+  /** Optional fetch implementation for deterministic provider testing without external network calls. */
+  fetchImpl?: typeof fetch;
 }
 
 const WEBHOOK_TOLERANCE_MS = 5 * 60 * 1000;
@@ -184,10 +188,22 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
         licenseTier: tenant.licenseTier,
         licenseKeyMasked: `${tenant.licenseKey.slice(0, 8)}••••${tenant.licenseKey.slice(-4)}`,
         whiteLabelBrand: tenant.whiteLabelBrand,
+        license: evaluateLicense(tenant.licenseTier, tenant.licenseKey),
       },
       actor: req.tenantCtx,
     };
   });
+
+  async function assertProjectQuota(tenantId: string): Promise<string | null> {
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, tenantId));
+    if (!tenant) return 'Tenant not found';
+    const ent = evaluateLicense(tenant.licenseTier, tenant.licenseKey);
+    const existing = await db.select({ id: projects.id }).from(projects).where(eq(projects.tenantId, tenantId));
+    if (existing.length >= ent.maxProjects) {
+      return `License tier "${ent.tier}" allows up to ${ent.maxProjects} projects. Upgrade your perpetual license key to add more.`;
+    }
+    return null;
+  }
 
   // 1. Projects (Agency Workspace + Onboarding)
   app.get('/api/projects', async (req) => {
@@ -202,6 +218,8 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
   app.post('/api/projects', async (req, reply) => {
     requirePermission(req, 'projects:manage');
+    const quotaErr = await assertProjectQuota(req.tenantCtx.tenantId);
+    if (quotaErr) return reply.code(403).send({ code: 'LICENSE_LIMIT', error: quotaErr });
     const body = req.body as {
       name?: string;
       primaryDomain?: string;
@@ -286,6 +304,8 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     }
     const name = str(body.name, 120);
     if (!name) return reply.code(400).send({ error: 'Confirm the business name' });
+    const quotaErr = await assertProjectQuota(req.tenantCtx.tenantId);
+    if (quotaErr) return reply.code(403).send({ code: 'LICENSE_LIMIT', error: quotaErr });
     const mode: OperatingMode = (['essentials', 'professional', 'autonomous'] as const).includes(body.mode as OperatingMode) ? (body.mode as OperatingMode) : 'essentials';
     const plan = OPERATING_MODES[mode];
     const budget = Number.isFinite(body.monthlyBudgetCents) ? Math.max(0, Math.min(10_000_000, Math.round(body.monthlyBudgetCents!))) : plan.defaultBudgetCents;
@@ -312,6 +332,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
         monthlyBudgetCents: budget,
         objective: str(body.objective, 300) || null,
         operatingMode: mode,
+        benchmarkOptIn: false,
         // Facts the user confirmed (their statements), not observations.
         businessProfile: {
           description: str(body.description, 600) || null,
@@ -354,9 +375,10 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     // Recurring work, sized by operating mode and by which providers are actually connected.
     const created: string[] = [];
     const homepage = `${siteUrl.origin}/`;
-    created.push((await queue.createSchedule({ tenantId: req.tenantCtx.tenantId, projectId: id, type: 'site_audit', payload: { url: homepage }, intervalMinutes: plan.auditEveryMinutes, createdBy: req.tenantCtx.userId, firstRunAt: new Date(Date.now() + plan.auditEveryMinutes * 60_000) })).id);
+    created.push((await queue.createSchedule({ tenantId: req.tenantCtx.tenantId, projectId: id, type: 'site_crawl', payload: { seedUrl: homepage, maxPages: 12 }, intervalMinutes: plan.auditEveryMinutes, createdBy: req.tenantCtx.userId, firstRunAt: new Date(Date.now() + plan.auditEveryMinutes * 60_000) })).id);
     const keys = await resolveProviderKeys(db, masterKey, req.tenantCtx.tenantId);
-    const liveEngines = (['perplexity', 'chatgpt'] as EngineId[]).filter((e) => probeAvailability(e, keys).available);
+    const candidateEngines: EngineId[] = ['perplexity', 'chatgpt', 'gemini', 'claude', 'grok', 'google_ai_overviews', 'google_ai_mode', 'copilot'];
+    const liveEngines = candidateEngines.filter((e) => probeAvailability(e, keys).available);
     let monitoring: { status: 'scheduled' | 'not_in_plan' | 'needs_provider_key'; engines: string[]; prompts: number } = { status: 'not_in_plan', engines: [], prompts: 0 };
     if (plan.probePrompts > 0) {
       if (!liveEngines.length) monitoring = { status: 'needs_provider_key', engines: [], prompts: 0 };
@@ -394,13 +416,23 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       if (done?.status === 'completed') completedAudits += 1;
     }
 
-    await recordAudit(req.tenantCtx, 'onboarding.completed', 'project', id, { mode, keywords: kw.length, prompts: pr.length, schedules: created.length });
+    // Automatically generate initial prioritised opportunities from completed bounded findings
+    const initialOpportunities = await synthesizeAndPersistOpportunities(db, req.tenantCtx.tenantId, id).catch(() => []);
+
+    await recordAudit(req.tenantCtx, 'onboarding.completed', 'project', id, {
+      mode,
+      keywords: kw.length,
+      prompts: pr.length,
+      schedules: created.length,
+      initialOpportunities: initialOpportunities.length,
+    });
     return reply.code(201).send({
       project,
       portfolio: { keywords: kw.length, prompts: pr.length },
       schedules: created.length,
       monitoring,
       initialAudit: { pages: pageSet.size, completed: completedAudits, queued: pageSet.size - completedAudits },
+      opportunitiesGenerated: initialOpportunities.length,
     });
   });
 
@@ -626,15 +658,17 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     }
     const saved = await persistAudit(db, req.tenantCtx.tenantId, projectId, result);
     const id = saved.id;
+    const autoOpps = await synthesizeAndPersistOpportunities(db, req.tenantCtx.tenantId, projectId).catch(() => []);
 
     const commerce = body.html ? auditAgentCommerceReadiness(safeUrl, body.html) : null;
     await recordAudit(req.tenantCtx, 'audit.executed', 'page_audit', id, {
       url: safeUrl,
       readinessScore: result.readinessScore,
       defectCount: result.defects.length,
+      autoOpportunities: autoOpps.length,
     });
 
-    return reply.code(201).send({ audit: saved, agentCommerce: commerce });
+    return reply.code(201).send({ audit: saved, agentCommerce: commerce, opportunitiesGenerated: autoOpps.length });
   });
 
   // 5. Crawler Log Intelligence
@@ -1069,6 +1103,12 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
         .from(contentDocuments)
         .where(and(eq(contentDocuments.id, existing.entityId), eq(contentDocuments.tenantId, req.tenantCtx.tenantId)));
       if (doc) {
+        if (existing.contentVersion != null && doc.version !== existing.contentVersion) {
+          return reply.code(409).send({
+            code: 'STALE_APPROVAL',
+            error: `Approval is bound to version v${existing.contentVersion}, but document is now at v${doc.version}. Submit a new approval for the latest revision.`,
+          });
+        }
         await db
           .update(contentDocuments)
           .set({ status: 'approved', updatedAt: new Date() })
@@ -1408,7 +1448,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     return { auditLogs: rows };
   });
 
-  registerCompletionRoutes(app, { db, masterKey, recordAudit });
+  registerCompletionRoutes(app, { db, queue, masterKey, fetchImpl: options.fetchImpl, recordAudit });
 
   return app;
 }

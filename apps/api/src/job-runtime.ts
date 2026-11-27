@@ -3,18 +3,26 @@ import {
   and,
   crawlRuns,
   decryptSecret,
+  desc,
   encryptedSecrets,
   eq,
+  generatedReports,
   inArray,
+  opportunities,
   pageAudits,
   projects,
+  rankSnapshots,
+  revenueEvents,
+  tenants,
   visibilityObservations,
   type SignalDb,
 } from '@signal/db';
 import { estimateOperationCostCents, type EngineId, type PageAuditResult, type VisibilityObservation } from '@signal/contracts';
 import { DurableJobQueue, type JobRow } from '@signal/jobs';
 import { ENGINE_CAPABILITIES, executeVisibilityProbe, ProviderUnavailableError } from '@signal/ai-visibility';
-import { crawlLiveUrl, runMultiPageSiteCrawl } from '@signal/search-infra';
+import { crawlLiveUrl, DataForSeoClient, runMultiPageSiteCrawl, SearchProviderUnavailableError } from '@signal/search-infra';
+import { buildWhiteLabelHtmlReport } from '@signal/content-execution';
+import { synthesizeAndPersistOpportunities } from './workforce-runtime.js';
 
 export const PROVIDER_KEY_NAMES = ['openai', 'anthropic', 'google', 'perplexity', 'xai', 'dataforseo'] as const;
 export type ProviderKeyName = (typeof PROVIDER_KEY_NAMES)[number];
@@ -198,14 +206,91 @@ export const JOB_HANDLERS: Record<string, Handler> = {
     for (const p of crawl.pages) {
       await persistAudit(db, job.tenantId, project.id, p, { crawlRunId: runId, internalLinks: p.internalLinks });
     }
-    return { result: { crawlRunId: runId, pagesCrawled: crawl.pagesCrawled, groupedIssues: crawl.groupedIssues.length }, actualCostCents: 0 };
+    const opps = await synthesizeAndPersistOpportunities(db, job.tenantId, project.id).catch(() => []);
+    return {
+      result: { crawlRunId: runId, pagesCrawled: crawl.pagesCrawled, groupedIssues: crawl.groupedIssues.length, opportunitiesGenerated: opps.length },
+      actualCostCents: 0,
+    };
+  },
+
+  async rank_check({ db, masterKey, job }) {
+    const project = await loadProject(db, job);
+    const { term, engine } = job.payload as { term?: string; engine?: 'google' | 'bing' };
+    if (!term?.trim()) throw new PermanentJobError('Invalid rank_check payload: term required');
+    const keys = await resolveProviderKeys(db, masterKey, job.tenantId);
+    const client = new DataForSeoClient(keys.dataforseo);
+    const serp = await client.analyzeSerp({
+      term: term.trim(),
+      market: project.market,
+      language: project.language,
+      brandDomains: [project.primaryDomain, ...project.additionalDomains],
+      engine: engine ?? 'google',
+    });
+    const snapId = `rs_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+    await db.insert(rankSnapshots).values({
+      id: snapId,
+      tenantId: job.tenantId,
+      projectId: project.id,
+      term: serp.term,
+      engine: engine === 'bing' ? 'bing_organic' : 'google_organic',
+      market: serp.market,
+      rank: serp.brandRank,
+      rankedUrl: serp.brandUrl,
+      aiOverviewPresent: serp.aiOverviewPresent,
+      serpFeatures: serp.serpFeatures,
+      topResults: serp.organicResults as unknown as Array<Record<string, unknown>>,
+      dataOrigin: 'live_observed',
+    });
+    return { result: { snapshotId: snapId, rank: serp.brandRank }, actualCostCents: 15 };
+  },
+
+  async report_generate({ db, job }) {
+    const project = await loadProject(db, job);
+    const [tenantRow] = await db.select().from(tenants).where(eq(tenants.id, job.tenantId));
+    const [auditRows, crawlRows, obsRows, oppRows, revRows] = await Promise.all([
+      db.select().from(pageAudits).where(and(eq(pageAudits.tenantId, job.tenantId), eq(pageAudits.projectId, project.id))),
+      db.select().from(crawlRuns).where(and(eq(crawlRuns.tenantId, job.tenantId), eq(crawlRuns.projectId, project.id))).orderBy(desc(crawlRuns.startedAt)).limit(1),
+      db.select().from(visibilityObservations).where(and(eq(visibilityObservations.tenantId, job.tenantId), eq(visibilityObservations.projectId, project.id))),
+      db.select().from(opportunities).where(and(eq(opportunities.tenantId, job.tenantId), eq(opportunities.projectId, project.id))).orderBy(desc(opportunities.priorityScore)),
+      db.select().from(revenueEvents).where(and(eq(revenueEvents.tenantId, job.tenantId), eq(revenueEvents.projectId, project.id))),
+    ]);
+    const citedCount = obsRows.filter((o) => o.cited).length;
+    const html = buildWhiteLabelHtmlReport({
+      brand: tenantRow?.whiteLabelBrand ?? null,
+      projectName: project.name,
+      primaryDomain: project.primaryDomain,
+      market: project.market,
+      kpis: {
+        citationRatePct: obsRows.length ? Math.round((citedCount / obsRows.length) * 100) : 0,
+        citationSampleSize: obsRows.length,
+        avgReadinessScore: auditRows.length ? Math.round(auditRows.reduce((s, a) => s + a.readinessScore, 0) / auditRows.length) : 0,
+        auditedPages: auditRows.length,
+        openOpportunities: oppRows.filter((o) => o.status === 'open').length,
+        attributedRevenueCents: revRows.reduce((s, r) => s + r.valueCents, 0),
+        monthlySpendCents: project.monthlySpendCents,
+      },
+      topOpportunities: oppRows.slice(0, 10),
+      groupedIssues: ((crawlRows[0]?.groupedIssues as Array<{ code: string; severity: string; affectedCount: number; recommendation: string }>) ?? []).slice(0, 12),
+    });
+    const repId = `rep_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+    await db.insert(generatedReports).values({
+      id: repId,
+      tenantId: job.tenantId,
+      projectId: project.id,
+      reportType: 'scheduled_executive',
+      format: 'html',
+      title: `${project.name} — Scheduled Executive Report`,
+      payloadText: html,
+      createdBy: 'system:scheduler',
+    });
+    return { result: { reportId: repId }, actualCostCents: 0 };
   },
 };
 
 export const JOB_TYPES = Object.keys(JOB_HANDLERS);
 
 function isPermanent(err: unknown): boolean {
-  if (err instanceof PermanentJobError || err instanceof ProviderUnavailableError) return true;
+  if (err instanceof PermanentJobError || err instanceof ProviderUnavailableError || err instanceof SearchProviderUnavailableError) return true;
   const msg = err instanceof Error ? err.message : '';
   return /SSRF_BLOCKED|HTTP 40[0134]/.test(msg);
 }

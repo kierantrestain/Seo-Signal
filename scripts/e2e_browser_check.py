@@ -1,5 +1,5 @@
 """
-SIGNAL End-to-End Browser Automation, Auth, 9-Section Navigation & Visual Verification Suite.
+SIGNAL End-to-End Customer Journey, Auth, URL Persistence, Binary PDF & Visual Verification Suite.
 Drives live SIGNAL Fastify API + Astryx 9-Section Web UI in headless Chrome via Playwright.
 """
 
@@ -9,10 +9,11 @@ import json
 import os
 import sys
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import sync_playwright
 
-BASE_URL = os.environ.get("SIGNAL_WEB_URL", "http://127.0.0.1:4173")
-OUT_DIR = Path(os.environ.get("SIGNAL_SCREENSHOT_DIR", "test-results/screenshots"))
+BASE_URL = os.environ.get("SIGNAL_WEB_URL", "http://127.0.0.1:4197")
+OUT_DIR = Path(os.environ.get("SIGNAL_SCREENSHOT_DIR", "test-results/screenshots_v3"))
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -47,10 +48,8 @@ def run() -> None:
             page.get_by_label("Workspace name").fill("Harbourline Agency")
             page.wait_for_timeout(300)
             page.get_by_role("button", name="Create workspace").click()
-            # Wait until setup screen disappears and app shell mounts
             page.locator("text=Set up SIGNAL").wait_for(state="hidden", timeout=15000)
             page.wait_for_timeout(1200)
-            # If bootstrapped workspace is empty and demo workspace exists, switch via Astryx Selector
             if page.locator("text=No projects yet").count() > 0:
                 page.get_by_text("Harbourline Agency").first.click()
                 page.wait_for_timeout(400)
@@ -68,28 +67,38 @@ def run() -> None:
             page.wait_for_timeout(300)
             page.get_by_text("Harbourline Drainage (Demo)").first.click()
             page.wait_for_selector("text=harbourline.example", timeout=10000)
-            page.wait_for_timeout(600)
+            page.wait_for_timeout(500)
 
         # Clear expected pre-auth /api/auth/me 401 probe; enforce zero console errors after login
         console_errors.clear()
 
-        # 1. Overview
+        nav = page.get_by_role("navigation", name="Side navigation")
+
+        # 1. Overview (including verified outcomes card)
         page.wait_for_selector("text=AI citation rate", timeout=15000)
         page.wait_for_selector("text=What to do next", timeout=10000)
-        page.wait_for_selector("text=Search knowledge graph", timeout=10000)
+        page.wait_for_selector("text=Verified outcomes", timeout=10000)
         checks.append({"check": "01_overview_loaded", "passed": page.locator("h1").count() >= 1})
         page.screenshot(path=str(OUT_DIR / "01_overview.png"), full_page=False)
 
-        # 2. Research (Keywords, Domain, SERP, Backlinks, CSV import)
-        page.get_by_role("navigation", name="Side navigation").get_by_text("Research", exact=True).click()
+        # 2. Research + URL-addressable reload persistence
+        nav.get_by_text("Research", exact=True).click()
         page.wait_for_selector("text=Live keyword discovery (DataForSEO)", timeout=10000)
         page.get_by_placeholder("Keyword phrase").fill("emergency drain jetting kent")
         page.locator("#astryx-app-shell-main").get_by_role("button", name="Add", exact=True).click()
         page.wait_for_selector("text=emergency drain jetting kent", timeout=10000)
-        checks.append({"check": "02_research_keyword_added", "passed": True})
-        page.screenshot(path=str(OUT_DIR / "02_research.png"), full_page=False)
 
-        nav = page.get_by_role("navigation", name="Side navigation")
+        # Reload page and verify URL query (?section=research&project=...) restores exact section & keyword
+        parsed_before = parse_qs(urlparse(page.url).query)
+        page.reload(wait_until="networkidle")
+        page.wait_for_selector("text=Live keyword discovery (DataForSEO)", timeout=15000)
+        page.wait_for_selector("text=emergency drain jetting kent", timeout=10000)
+        checks.append({
+            "check": "02_research_keyword_and_url_reload_persistence",
+            "passed": parsed_before.get("section") == ["research"] and bool(parsed_before.get("project")),
+            "url": page.url,
+        })
+        page.screenshot(path=str(OUT_DIR / "02_research.png"), full_page=False)
 
         # 3. Visibility (8 AI surfaces, Prompt portfolio, Raw evidence)
         nav.get_by_text("Visibility", exact=True).click()
@@ -106,43 +115,84 @@ def run() -> None:
         checks.append({"check": "04_website_crawler_logs_persisted", "passed": True})
         page.screenshot(path=str(OUT_DIR / "04_website.png"), full_page=False)
 
-        # 5. Opportunities (Auto-generate from evidence)
+        # 5. Opportunities (Generate + lifecycle Assign update)
         nav.get_by_text("Opportunities", exact=True).click()
         page.wait_for_selector("text=Evidence-backed opportunity centre", timeout=10000)
         page.get_by_role("button", name="Generate from evidence").click()
         page.wait_for_selector("text=Opportunities updated", timeout=10000)
-        checks.append({"check": "05_opportunities_generated", "passed": True})
+        page.get_by_role("button", name="Assign").first.click()
+        page.wait_for_selector("text=in progress", timeout=10000)
+        checks.append({"check": "05_opportunities_generated_and_assigned", "passed": True})
         page.screenshot(path=str(OUT_DIR / "05_opportunities.png"), full_page=False)
 
-        # 6. Content (Visual Editor + Preview + Factual Gate)
+        # 6. Content (Generate grounded draft from telemetry + Preview)
         nav.get_by_text("Content", exact=True).click()
         page.wait_for_selector("text=Factual validation & publishing gate", timeout=10000)
+        page.get_by_role("button", name="Generate grounded draft").click()
+        page.wait_for_selector("text=Generated evidence-grounded draft", timeout=10000)
         page.get_by_text("Preview", exact=True).click()
-        checks.append({"check": "06_content_visual_editor", "passed": True})
+        checks.append({"check": "06_content_grounded_brief_and_preview", "passed": True})
         page.screenshot(path=str(OUT_DIR / "06_content.png"), full_page=False)
 
-        # 7. Automation (Central Assistant + 6 Specialists + Benchmark)
+        # 7. Automation (Real executable specialist producing persisted deliverables + synthetic benchmark label)
         nav.get_by_text("Automation", exact=True).click()
         page.wait_for_selector("text=SIGNAL Central Assistant & specialist delegation", timeout=10000)
         page.get_by_placeholder("e.g. Audit technical schema defects and queue fixes").fill(
-            "Audit technical schema defects and queue fixes"
+            "Audit technical schema defects and draft an evidence-grounded update"
         )
         page.get_by_role("button", name="Execute task").click()
         page.wait_for_selector("text=Automation updated", timeout=10000)
-        checks.append({"check": "07_automation_specialist_executed", "passed": True})
+        page.wait_for_selector("text=Open draft in Content", timeout=10000)
         page.screenshot(path=str(OUT_DIR / "07_automation.png"), full_page=False)
+        page.get_by_text("Strategy memory & benchmark").click()
+        page.wait_for_selector("text=Synthetic algorithm benchmark", timeout=10000)
+        checks.append({"check": "07_automation_real_deliverables_and_benchmark_label", "passed": True})
 
-        # 8. Reports (White-label HTML/PDF, CSV, Prospect audit, OVELIO)
+        # 8. Reports (Genuine binary %PDF-1.4 report generation & download verification + OVELIO attribution notice)
         nav.get_by_text("Reports", exact=True).click()
-        page.wait_for_selector("text=OVELIO revenue attribution & ROI", timeout=10000)
-        checks.append({"check": "08_reports_loaded", "passed": True})
+        page.wait_for_selector("text=OVELIO revenue attribution & compute ratio", timeout=10000)
+        page.wait_for_selector("text=distinct from incremental profit", timeout=10000)
+        qs = parse_qs(urlparse(page.url).query)
+        project_id = qs.get("project", [""])[0]
+        tenant_id = qs.get("tenant", [""])[0]
+        pdf_headers = {
+            "content-type": "application/json",
+            "x-requested-with": "signal",
+            **({"x-signal-tenant": tenant_id} if tenant_id else {}),
+        }
+        pdf_create = page.request.post(
+            f"{BASE_URL}/api/projects/{project_id}/reports/generate",
+            data=json.dumps({"format": "pdf", "dataset": "executive"}),
+            headers=pdf_headers,
+        )
+        assert pdf_create.status == 201, f"PDF generate failed: {pdf_create.status}"
+        pdf_meta = pdf_create.json()
+        pdf_download = page.request.get(
+            f"{BASE_URL}{pdf_meta['downloadUrl']}",
+            headers={"x-signal-tenant": tenant_id} if tenant_id else {},
+        )
+        pdf_bytes = pdf_download.body()
+        pdf_ok = (
+            pdf_download.status == 200
+            and "application/pdf" in pdf_download.headers.get("content-type", "")
+            and pdf_bytes.startswith(b"%PDF-1.4")
+            and b"%%EOF" in pdf_bytes
+        )
+        page.reload(wait_until="networkidle")
+        page.wait_for_selector("text=Generated report archive", timeout=10000)
+        checks.append({"check": "08_reports_binary_pdf_verified", "passed": pdf_ok, "pdfBytes": len(pdf_bytes)})
         page.screenshot(path=str(OUT_DIR / "08_reports.png"), full_page=False)
 
-        # 9. Settings (Integration Centre, Members, API Tokens)
+        # 9. Settings (Integration Centre test button + Perpetual License card in Workspace)
         nav.get_by_text("Settings", exact=True).click()
         page.wait_for_selector("text=Encrypted BYOK credential vault", timeout=10000)
-        checks.append({"check": "09_settings_integration_centre", "passed": True})
+        page.get_by_role("button", name="Test", exact=True).first.click()
+        page.wait_for_selector("text=Settings", timeout=10000)
         page.screenshot(path=str(OUT_DIR / "09_settings.png"), full_page=False)
+        page.get_by_text("Projects, license & backup").click()
+        page.wait_for_selector("text=Perpetual license & customer-owned backup", timeout=10000)
+        page.wait_for_selector("text=No vendor phone-home", timeout=10000)
+        checks.append({"check": "09_settings_integration_test_and_license", "passed": True})
 
         # 10. Dark mode Stone theme verification
         nav.get_by_role("button", name="Dark").click()
@@ -155,7 +205,7 @@ def run() -> None:
 
     report = {
         "checks": checks,
-        "allChecksPassed": all(c["passed"] for c in checks) and len(console_errors) == 0 and len(page_errors) == 0,
+        "allChecksPassed": all(bool(c["passed"]) for c in checks) and len(console_errors) == 0 and len(page_errors) == 0,
         "consoleErrors": console_errors,
         "pageErrors": page_errors,
         "screenshotsDir": str(OUT_DIR),

@@ -550,11 +550,18 @@ CREATE TABLE IF NOT EXISTS generated_reports (
 CREATE INDEX IF NOT EXISTS generated_reports_tenant_idx ON generated_reports(tenant_id, created_at DESC);
 `;
 
+const PDF_REPORTS_SQL = `
+-- 0005_pdf_reports: allow downloadable binary PDF format in generated_reports
+ALTER TABLE generated_reports DROP CONSTRAINT IF EXISTS generated_reports_format_check;
+ALTER TABLE generated_reports ADD CONSTRAINT generated_reports_format_check CHECK (format IN ('html', 'csv', 'json', 'pdf'));
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { id: '0001_baseline', sql: BASELINE_SQL },
   { id: '0002_budget_reservations_schedules_indexes', sql: BUDGETS_SCHEDULES_SQL },
   { id: '0003_onboarding_profile_prompts_nullable_metrics', sql: ONBOARDING_SQL },
   { id: '0004_product_completion', sql: PRODUCT_COMPLETION_SQL },
+  { id: '0005_pdf_reports', sql: PDF_REPORTS_SQL },
 ];
 
 export const MIGRATION_LOCK_KEY = 7_420_118_003;

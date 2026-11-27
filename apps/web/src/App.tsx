@@ -4,6 +4,7 @@ import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
+import { Icon } from '@astryxdesign/core/Icon';
 import { Selector } from '@astryxdesign/core/Selector';
 import { SideNav, SideNavItem, SideNavSection } from '@astryxdesign/core/SideNav';
 import { Stack } from '@astryxdesign/core/Stack';
@@ -57,50 +58,85 @@ type SectionId =
   | 'onboarding';
 
 const SECTION_META: Record<SectionId, { title: string; subtitle: string }> = {
-  overview: { title: 'Overview', subtitle: 'AI visibility, technical health, next priorities, and revenue attribution' },
+  overview: { title: 'Overview', subtitle: 'What changed, why it matters, what to do next, and verified outcomes' },
   research: { title: 'Research', subtitle: 'Domain explorer, keyword demand, SERP ranks, backlinks, content gaps, and first-party imports' },
   visibility: { title: 'Visibility', subtitle: 'Multi-engine AI mentions, citations, prompt portfolios, competitors, and raw evidence' },
   website: { title: 'Website', subtitle: 'Multi-page crawling, grouped technical issues, Lighthouse, AI crawler logs, and agent commerce' },
-  opportunities: { title: 'Opportunities', subtitle: 'Evidence-backed actions with commercial value, proposed solutions, and measurable criteria' },
+  opportunities: { title: 'Opportunities', subtitle: 'Evidence-backed actions with commercial value, lifecycle tracking, and measurable criteria' },
   content: { title: 'Content', subtitle: 'Visual editor, evidence-led briefs, factual fidelity gate, diffs, and connector publishing' },
-  automation: { title: 'Automation', subtitle: 'Central assistant, six specialists, approval gates, schedules, experimentation, and strategy memory' },
-  reports: { title: 'Reports', subtitle: 'White-label HTML/PDF executive reports, CSV exports, prospect audits, and OVELIO attribution' },
-  settings: { title: 'Settings', subtitle: 'Integration centre, members & RBAC, API tokens, branding, saved views, and backups' },
+  automation: { title: 'Automation', subtitle: 'Central assistant, six executable specialists, approvals, schedules, and strategy memory' },
+  reports: { title: 'Reports', subtitle: 'Downloadable white-label PDF & HTML reports, CSV exports, prospect audits, and OVELIO attribution' },
+  settings: { title: 'Settings', subtitle: 'Integration centre, connection tests, members & RBAC, API tokens, license, and backups' },
   onboarding: { title: 'Add a website', subtitle: 'URL-first evidence-backed site discovery, confirmed by you' },
 };
 
-const ICON_PROPS = { size: 16, strokeWidth: 1.5 };
 const PROJECT_STORAGE_KEY = 'signal.activeProjectId';
+const TENANT_STORAGE_KEY = 'signal.activeTenantId';
+
+function readInitialUrlState(): { section: SectionId; projectId: string; tenantId: string } {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const sec = params.get('section');
+    const proj = params.get('project') || window.localStorage.getItem(PROJECT_STORAGE_KEY) || '';
+    const tenant = params.get('tenant') || window.localStorage.getItem(TENANT_STORAGE_KEY) || '';
+    const validSec: SectionId = sec && sec in SECTION_META ? (sec as SectionId) : 'overview';
+    return { section: validSec, projectId: proj, tenantId: tenant };
+  } catch {
+    return { section: 'overview', projectId: '', tenantId: '' };
+  }
+}
 
 export function App({ session, activeMembership, signOut }: SessionContextValue) {
+  const initialUrl = useMemo(() => readInitialUrlState(), []);
+  const initialTenantId = useMemo(() => {
+    if (initialUrl.tenantId && session.memberships.some((m) => m.tenantId === initialUrl.tenantId)) {
+      return initialUrl.tenantId;
+    }
+    return activeMembership?.tenantId ?? '';
+  }, [initialUrl.tenantId, session.memberships, activeMembership?.tenantId]);
+
   const [mode, setMode] = useState<'light' | 'dark'>('light');
-  const [activeSection, setActiveSection] = useState<SectionId>('overview');
+  const [activeSection, setActiveSectionState] = useState<SectionId>(initialUrl.section);
   const [dateRange, setDateRange] = useState<DateRangeKey>('30d');
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
-  const [activeProjectId, setActiveProjectId] = useState<string>(() => {
-    try {
-      return window.localStorage.getItem(PROJECT_STORAGE_KEY) ?? '';
-    } catch {
-      return '';
-    }
-  });
+  const [activeProjectId, setActiveProjectId] = useState<string>(initialUrl.projectId);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [integrations, setIntegrations] = useState<IntegrationStatusItem[]>([]);
   const [savedViews, setSavedViews] = useState<SavedViewRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [globalQuery, setGlobalQuery] = useState('');
-  const [activeTenantId, setActiveTenantId] = useState<string>(activeMembership?.tenantId ?? '');
+  const [activeTenantId, setActiveTenantId] = useState<string>(initialTenantId);
 
   // Cross-section handoffs (Opportunity -> Content Editor or Automation Lab)
-  const [contentPrefill, setContentPrefill] = useState<{ title: string; targetUrl: string; targetQuery: string; briefNote?: string } | null>(null);
+  const [contentPrefill, setContentPrefill] = useState<{ opportunityId?: string; title: string; targetUrl: string; targetQuery: string; briefNote?: string } | null>(null);
   const [labPrefill, setLabPrefill] = useState<{ query: string; baselineText?: string } | null>(null);
 
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const currentMembership = session.memberships.find((m) => m.tenantId === activeTenantId) ?? activeMembership;
 
-  function persistProjectSelection(projectId: string) {
+  function syncUrl(section: SectionId, projectId: string, tenantId = activeTenantId) {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('section', section);
+      if (projectId) url.searchParams.set('project', projectId);
+      else url.searchParams.delete('project');
+      if (tenantId) url.searchParams.set('tenant', tenantId);
+      else url.searchParams.delete('tenant');
+      window.history.replaceState(null, '', url.toString());
+    } catch {
+      // ignore in restricted environments
+    }
+  }
+
+  function setActiveSection(section: SectionId) {
+    setActiveSectionState(section);
+    syncUrl(section, activeProjectId, activeTenantId);
+  }
+
+  function persistProjectSelection(projectId: string, tenantId = activeTenantId) {
     setActiveProjectId(projectId);
+    syncUrl(activeSection, projectId, tenantId);
     try {
       if (projectId) window.localStorage.setItem(PROJECT_STORAGE_KEY, projectId);
       else window.localStorage.removeItem(PROJECT_STORAGE_KEY);
@@ -112,10 +148,15 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
   function handleSelectTenant(tenantId: string) {
     setActiveTenant(tenantId);
     setActiveTenantId(tenantId);
+    try {
+      window.localStorage.setItem(TENANT_STORAGE_KEY, tenantId);
+    } catch {
+      // storage unavailable
+    }
     setOverview(null);
     setProjects([]);
-    persistProjectSelection('');
-    void loadAll();
+    persistProjectSelection('', tenantId);
+    void loadAll(undefined, tenantId);
   }
 
   async function loadAuxiliary() {
@@ -127,9 +168,11 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
     setSavedViews(svRes.savedViews);
   }
 
-  async function loadAll(targetProjectId?: string) {
+  async function loadAll(targetProjectId?: string, tenantOverride?: string) {
     setLoading(true);
     setError(null);
+    const effectiveTenant = tenantOverride ?? activeTenantId;
+    if (effectiveTenant) setActiveTenant(effectiveTenant);
     try {
       const [list] = await Promise.all([signalApi.listProjects(), loadAuxiliary()]);
       setProjects(list.projects);
@@ -139,7 +182,7 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
           ? preferred
           : list.projects[0]?.id;
       if (chosen) {
-        persistProjectSelection(chosen);
+        persistProjectSelection(chosen, effectiveTenant);
         const ov = await signalApi.getOverview(chosen);
         setOverview(ov);
       } else {
@@ -153,7 +196,15 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
   }
 
   useEffect(() => {
-    void loadAll();
+    if (initialTenantId) {
+      setActiveTenant(initialTenantId);
+      try {
+        window.localStorage.setItem(TENANT_STORAGE_KEY, initialTenantId);
+      } catch {
+        // storage unavailable
+      }
+    }
+    void loadAll(initialUrl.projectId || undefined, initialTenantId);
   }, []);
 
   // Keyboard shortcut: Cmd+K / Ctrl+K focuses universal search/jump
@@ -234,7 +285,7 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
       header={
         <Stack direction="horizontal" align="center" justify="between" paddingInline={2} paddingBlock={1}>
           <Stack direction="horizontal" align="center" gap={2}>
-            <Radar size={18} strokeWidth={1.75} />
+            <Icon icon={Radar} size="md" />
             <Text type="large" size="base" weight="semibold">
               SIGNAL
             </Text>
@@ -243,7 +294,7 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
             label="Add"
             variant="ghost"
             size="sm"
-            icon={<Plus {...ICON_PROPS} />}
+            icon={<Icon icon={Plus} size="sm" />}
             onClick={() => setActiveSection('onboarding')}
           />
         </Stack>
@@ -316,7 +367,7 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
               label={mode === 'light' ? 'Dark' : 'Light'}
               variant="ghost"
               size="sm"
-              icon={mode === 'light' ? <Moon {...ICON_PROPS} /> : <Sun {...ICON_PROPS} />}
+              icon={<Icon icon={mode === 'light' ? Moon : Sun} size="sm" />}
               onClick={() => setMode((m) => (m === 'light' ? 'dark' : 'light'))}
             />
           </Stack>
@@ -324,24 +375,24 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
       }
     >
       <SideNavSection title="Intelligence">
-        <SideNavItem label="Overview" icon={<Activity {...ICON_PROPS} />} isSelected={activeSection === 'overview'} onClick={() => setActiveSection('overview')} />
-        <SideNavItem label="Research" icon={<Search {...ICON_PROPS} />} isSelected={activeSection === 'research'} onClick={() => setActiveSection('research')} />
-        <SideNavItem label="Visibility" icon={<Compass {...ICON_PROPS} />} isSelected={activeSection === 'visibility'} onClick={() => setActiveSection('visibility')} />
-        <SideNavItem label="Website" icon={<Globe {...ICON_PROPS} />} isSelected={activeSection === 'website'} onClick={() => setActiveSection('website')} />
+        <SideNavItem label="Overview" icon={<Icon icon={Activity} size="sm" />} isSelected={activeSection === 'overview'} onClick={() => setActiveSection('overview')} />
+        <SideNavItem label="Research" icon={<Icon icon={Search} size="sm" />} isSelected={activeSection === 'research'} onClick={() => setActiveSection('research')} />
+        <SideNavItem label="Visibility" icon={<Icon icon={Compass} size="sm" />} isSelected={activeSection === 'visibility'} onClick={() => setActiveSection('visibility')} />
+        <SideNavItem label="Website" icon={<Icon icon={Globe} size="sm" />} isSelected={activeSection === 'website'} onClick={() => setActiveSection('website')} />
       </SideNavSection>
 
       <SideNavSection title="Execution">
         <SideNavItem
           label="Opportunities"
-          icon={<Lightbulb {...ICON_PROPS} />}
+          icon={<Icon icon={Lightbulb} size="sm" />}
           isSelected={activeSection === 'opportunities'}
           endContent={overview && overview.kpis.openOpportunities > 0 ? <Token label={String(overview.kpis.openOpportunities)} size="sm" /> : undefined}
           onClick={() => setActiveSection('opportunities')}
         />
-        <SideNavItem label="Content" icon={<FileEdit {...ICON_PROPS} />} isSelected={activeSection === 'content'} onClick={() => setActiveSection('content')} />
+        <SideNavItem label="Content" icon={<Icon icon={FileEdit} size="sm" />} isSelected={activeSection === 'content'} onClick={() => setActiveSection('content')} />
         <SideNavItem
           label="Automation"
-          icon={<Bot {...ICON_PROPS} />}
+          icon={<Icon icon={Bot} size="sm" />}
           isSelected={activeSection === 'automation'}
           endContent={overview && overview.kpis.pendingApprovals > 0 ? <Token label={String(overview.kpis.pendingApprovals)} size="sm" /> : undefined}
           onClick={() => setActiveSection('automation')}
@@ -349,8 +400,8 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
       </SideNavSection>
 
       <SideNavSection title="Commercial">
-        <SideNavItem label="Reports" icon={<FileBarChart2 {...ICON_PROPS} />} isSelected={activeSection === 'reports'} onClick={() => setActiveSection('reports')} />
-        <SideNavItem label="Settings" icon={<Settings {...ICON_PROPS} />} isSelected={activeSection === 'settings'} onClick={() => setActiveSection('settings')} />
+        <SideNavItem label="Reports" icon={<Icon icon={FileBarChart2} size="sm" />} isSelected={activeSection === 'reports'} onClick={() => setActiveSection('reports')} />
+        <SideNavItem label="Settings" icon={<Icon icon={Settings} size="sm" />} isSelected={activeSection === 'settings'} onClick={() => setActiveSection('settings')} />
       </SideNavSection>
 
       {savedViews.length > 0 && (
@@ -359,7 +410,7 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
             <SideNavItem
               key={v.id}
               label={v.name}
-              icon={<Bookmark {...ICON_PROPS} />}
+              icon={<Icon icon={Bookmark} size="sm" />}
               isSelected={false}
               onClick={() => {
                 if (v.section in SECTION_META) setActiveSection(v.section as SectionId);
@@ -400,7 +451,7 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
               { value: 'all', label: 'All time' },
             ]}
           />
-          <Button label="Save view" variant="ghost" size="sm" icon={<Bookmark {...ICON_PROPS} />} onClick={() => void handlePinCurrentView()} />
+          <Button label="Save view" variant="ghost" size="sm" icon={<Icon icon={Bookmark} size="sm" />} onClick={() => void handlePinCurrentView()} />
           <Button label="Refresh" variant="secondary" size="sm" onClick={() => void loadAll(activeProjectId)} />
         </Stack>
       }
@@ -456,6 +507,7 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
                   onNavigate={(s) => setActiveSection(s as SectionId)}
                   onDraftOpportunity={(opp) => {
                     setContentPrefill({
+                      opportunityId: opp.id,
                       title: opp.title,
                       targetUrl: opp.targetUrl ?? `https://${overview.project.primaryDomain}/`,
                       targetQuery: opp.targetQuery ?? opp.title,
@@ -490,6 +542,7 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
                   onRefresh={() => loadAll(activeProjectId)}
                   onDraftInContent={(opp) => {
                     setContentPrefill({
+                      opportunityId: opp.id,
                       title: opp.title,
                       targetUrl: opp.targetUrl ?? `https://${overview.project.primaryDomain}/`,
                       targetQuery: opp.targetQuery ?? opp.title,
@@ -516,6 +569,7 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
                   data={overview}
                   labPrefill={labPrefill}
                   onRefresh={() => loadAll(activeProjectId)}
+                  onNavigate={(s) => setActiveSection(s as SectionId)}
                 />
               )}
               {activeSection === 'reports' && (

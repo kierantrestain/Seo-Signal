@@ -242,7 +242,7 @@ export function OverviewSection({
               <Button label="Open automation" variant="ghost" size="sm" onClick={() => onNavigate('automation')} />
             </Stack>
             <Divider />
-            <Grid columns={3} gap={2}>
+            <Grid columns={4} gap={2}>
               <Card padding={3}>
                 <Stack direction="vertical" gap={0.5}>
                   <Text type="supporting" size="xsm" color="secondary">Keywords</Text>
@@ -253,6 +253,15 @@ export function OverviewSection({
                 <Stack direction="vertical" gap={0.5}>
                   <Text type="supporting" size="xsm" color="secondary">Backlinks</Text>
                   <Text type="large" size="lg" weight="semibold" hasTabularNumbers>{data.kpis.backlinksCount ?? 0}</Text>
+                </Stack>
+              </Card>
+              <Card padding={3}>
+                <Stack direction="vertical" gap={0.5}>
+                  <Text type="supporting" size="xsm" color="secondary">Verified outcomes</Text>
+                  <Text type="large" size="lg" weight="semibold" hasTabularNumbers>
+                    {data.opportunities.filter((o) => o.status === 'verified' || o.status === 'implemented').length +
+                      data.experiments.filter((e) => e.status === 'completed').length}
+                  </Text>
                 </Stack>
               </Card>
               <Card padding={3}>
@@ -347,6 +356,9 @@ export function ResearchSection({
   const [seedQuery, setSeedQuery] = useState('');
   const [filterQuery, setFilterQuery] = useState('');
   const [intentFilter, setIntentFilter] = useState('all');
+  const [sortBy, setSortBy] = useState<'term' | 'volume_desc' | 'kd_asc' | 'rank_asc'>('volume_desc');
+  const [page, setPage] = useState(1);
+  const pageSize = 15;
   const [manualTerm, setManualTerm] = useState('');
   const [manualCluster, setManualCluster] = useState('Core services');
   const [manualRank, setManualRank] = useState('');
@@ -386,17 +398,59 @@ export function ResearchSection({
     setDomainQuery(data.project.primaryDomain);
     setBacklinkDomain(data.project.primaryDomain);
     setFpIdentifier(`https://${data.project.primaryDomain}/`);
+    setPage(1);
     void loadSummary();
   }, [data.project.id]);
 
+  useEffect(() => {
+    setPage(1);
+  }, [filterQuery, intentFilter, sortBy]);
+
   const filteredKeywords = useMemo<KeywordRow[]>(() => {
     const q = filterQuery.trim().toLowerCase();
-    return data.keywords.filter((k) => {
+    const list = data.keywords.filter((k) => {
       if (intentFilter !== 'all' && k.intent !== intentFilter) return false;
       if (!q) return true;
       return k.term.toLowerCase().includes(q) || k.cluster.toLowerCase().includes(q);
     });
-  }, [data.keywords, filterQuery, intentFilter]);
+    return [...list].sort((a, b) => {
+      if (sortBy === 'term') return a.term.localeCompare(b.term);
+      if (sortBy === 'volume_desc') return (b.monthlyVolume ?? -1) - (a.monthlyVolume ?? -1);
+      if (sortBy === 'kd_asc') return (a.difficulty ?? 999) - (b.difficulty ?? 999);
+      return (a.currentRank ?? 999) - (b.currentRank ?? 999);
+    });
+  }, [data.keywords, filterQuery, intentFilter, sortBy]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredKeywords.length / pageSize));
+  const pagedKeywords = useMemo(
+    () => filteredKeywords.slice((page - 1) * pageSize, page * pageSize),
+    [filteredKeywords, page],
+  );
+
+  function handleExportKeywordsCsv() {
+    const header = 'term,cluster,intent,monthly_volume,difficulty,cpc_pence,current_rank,ai_overview,source';
+    const rows = filteredKeywords.map((k) =>
+      [
+        JSON.stringify(k.term),
+        JSON.stringify(k.cluster),
+        k.intent,
+        k.monthlyVolume ?? '',
+        k.difficulty ?? '',
+        k.cpcPence ?? '',
+        k.currentRank ?? '',
+        k.aiOverviewPresent ? 'true' : 'false',
+        k.dataOrigin,
+      ].join(','),
+    );
+    const blob = new Blob([[header, ...rows].join('\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${data.project.slug}-keywords.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setStatusMsg({ status: 'info', text: `Exported ${filteredKeywords.length} filtered keywords to CSV.` });
+  }
 
   async function handleExploreKeywords() {
     if (!seedQuery.trim()) return;
@@ -641,7 +695,7 @@ export function ResearchSection({
           <Card padding={4}>
             <Stack direction="vertical" gap={3}>
               <Stack direction="horizontal" justify="between" align="end" wrap="wrap" gap={2}>
-                <Stack direction="horizontal" gap={2} align="end">
+                <Stack direction="horizontal" gap={2} align="end" wrap="wrap">
                   <TextInput
                     label="Filter keywords"
                     value={filterQuery}
@@ -662,18 +716,64 @@ export function ResearchSection({
                       { value: 'navigational', label: 'Navigational' },
                     ]}
                   />
+                  <Selector
+                    label="Sort by"
+                    size="sm"
+                    value={sortBy}
+                    onChange={(v) => {
+                      if (v === 'term' || v === 'volume_desc' || v === 'kd_asc' || v === 'rank_asc') {
+                        setSortBy(v);
+                      }
+                    }}
+                    options={[
+                      { value: 'volume_desc', label: 'Volume (high to low)' },
+                      { value: 'rank_asc', label: 'Rank (best first)' },
+                      { value: 'kd_asc', label: 'Difficulty (low to high)' },
+                      { value: 'term', label: 'Keyword (A to Z)' },
+                    ]}
+                  />
+                  <Button
+                    label="Export CSV"
+                    variant="secondary"
+                    size="sm"
+                    isDisabled={filteredKeywords.length === 0}
+                    onClick={handleExportKeywordsCsv}
+                  />
                 </Stack>
                 <Text type="supporting" size="xsm" color="secondary" hasTabularNumbers>
-                  Showing {filteredKeywords.length} of {data.keywords.length} keywords · Unknown metrics stay blank (—)
+                  Showing {pagedKeywords.length} of {filteredKeywords.length} filtered ({data.keywords.length} total) · Unknown metrics stay blank (—)
                 </Text>
               </Stack>
               <Table
                 columns={kwColumns}
-                data={filteredKeywords}
+                data={pagedKeywords}
                 idKey="id"
                 density="compact"
                 emptyState={<EmptyState title="No matching keywords" description="Discover keywords via DataForSEO, import a CSV, or add terms manually." />}
               />
+              {totalPages > 1 && (
+                <Stack direction="horizontal" justify="between" align="center">
+                  <Text type="supporting" size="xsm" color="secondary" hasTabularNumbers>
+                    Page {page} of {totalPages}
+                  </Text>
+                  <Stack direction="horizontal" gap={1.5}>
+                    <Button
+                      label="Previous"
+                      variant="secondary"
+                      size="sm"
+                      isDisabled={page <= 1}
+                      onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    />
+                    <Button
+                      label="Next"
+                      variant="secondary"
+                      size="sm"
+                      isDisabled={page >= totalPages}
+                      onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                    />
+                  </Stack>
+                </Stack>
+              )}
             </Stack>
           </Card>
         </Stack>

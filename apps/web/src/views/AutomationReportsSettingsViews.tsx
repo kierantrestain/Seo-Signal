@@ -35,10 +35,12 @@ export function AutomationSection({
   data,
   labPrefill,
   onRefresh,
+  onNavigate,
 }: {
   data: OverviewResponse;
   labPrefill?: { query: string; baselineText?: string } | null;
   onRefresh: () => Promise<void>;
+  onNavigate: (section: string) => void;
 }) {
   const [tab, setTab] = useState<AutomationTab>('workforce');
   const [busy, setBusy] = useState(false);
@@ -69,7 +71,8 @@ export function AutomationSection({
   const [schedEvery, setSchedEvery] = useState('10080');
 
   // Adaptive vs Fixed Benchmark & Network state
-  const [benchmark, setBenchmark] = useState<Awaited<ReturnType<typeof signalApi.getAdaptiveBenchmark>>['benchmark'] | null>(null);
+  const [benchmarkMeta, setBenchmarkMeta] = useState<Awaited<ReturnType<typeof signalApi.getAdaptiveBenchmark>> | null>(null);
+  const benchmark = benchmarkMeta?.benchmark ?? null;
   const [network, setNetwork] = useState<Awaited<ReturnType<typeof signalApi.getBenchmarkNetwork>> | null>(null);
 
   useEffect(() => {
@@ -90,7 +93,7 @@ export function AutomationSection({
 
   useEffect(() => {
     void loadSchedules();
-    void signalApi.getAdaptiveBenchmark().then((r) => setBenchmark(r.benchmark)).catch(() => undefined);
+    void signalApi.getAdaptiveBenchmark().then(setBenchmarkMeta).catch(() => undefined);
     void signalApi.getBenchmarkNetwork().then(setNetwork).catch(() => undefined);
   }, [data.project.id]);
 
@@ -108,6 +111,20 @@ export function AutomationSection({
       await onRefresh();
     } catch (err) {
       setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to execute specialist task.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCancelTask(taskId: string) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await signalApi.cancelAutomationTask(taskId);
+      setNotice({ status: 'info', text: `Cancelled specialist task ${taskId}.` });
+      await onRefresh();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to cancel task.' });
     } finally {
       setBusy(false);
     }
@@ -293,23 +310,70 @@ export function AutomationSection({
               {(data.automationTasks?.length ?? 0) === 0 ? (
                 <Text type="supporting" size="sm" color="secondary">No specialist tasks executed yet.</Text>
               ) : (
-                data.automationTasks!.slice(0, 10).map((t) => (
-                  <Card key={t.id} padding={3}>
-                    <Stack direction="vertical" gap={1.5}>
-                      <Stack direction="horizontal" justify="between" align="center" wrap="wrap" gap={2}>
-                        <Text type="body" size="sm" weight="semibold">{t.title}</Text>
-                        <Stack direction="horizontal" gap={1}>
-                          <Token label={t.agentId.replace(/_/g, ' ')} size="sm" />
-                          <Token label={t.status.replace(/_/g, ' ')} size="sm" />
+                data.automationTasks!.slice(0, 10).map((t) => {
+                  const ev = t.evidence ?? [];
+                  const docId = ev.find((e) => e.type === 'artifact_document')?.detail ?? null;
+                  const repId = ev.find((e) => e.type === 'artifact_report')?.detail ?? null;
+                  const oppCsv = ev.find((e) => e.type === 'artifact_opportunities')?.detail ?? '';
+                  const oppIds = oppCsv ? oppCsv.split(',').filter(Boolean) : [];
+                  return (
+                    <Card key={t.id} padding={3}>
+                      <Stack direction="vertical" gap={1.5}>
+                        <Stack direction="horizontal" justify="between" align="center" wrap="wrap" gap={2}>
+                          <Text type="body" size="sm" weight="semibold">{t.title}</Text>
+                          <Stack direction="horizontal" gap={1} align="center">
+                            <Token label={t.agentId.replace(/_/g, ' ')} size="sm" />
+                            <Token label={t.status.replace(/_/g, ' ')} size="sm" />
+                            {t.status !== 'cancelled' && (
+                              <Button
+                                label="Cancel"
+                                variant="ghost"
+                                size="sm"
+                                isDisabled={busy}
+                                onClick={() => void handleCancelTask(t.id)}
+                              />
+                            )}
+                          </Stack>
+                        </Stack>
+                        {t.summary && <Text type="supporting" size="sm" color="secondary">{t.summary}</Text>}
+                        <Stack direction="horizontal" gap={1.5} wrap="wrap">
+                          {oppIds.length > 0 && (
+                            <Button
+                              label={`View ${oppIds.length} opportunit${oppIds.length === 1 ? 'y' : 'ies'}`}
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => onNavigate('opportunities')}
+                            />
+                          )}
+                          {docId && (
+                            <Button
+                              label="Open draft in Content"
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => onNavigate('content')}
+                            />
+                          )}
+                          {t.approvalId && (
+                            <Button
+                              label="Review approval"
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => setTab('approvals')}
+                            />
+                          )}
+                          {repId && (
+                            <Button
+                              label="Download report"
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => window.open(`/api/reports/${repId}/download`, '_blank', 'noopener,noreferrer')}
+                            />
+                          )}
                         </Stack>
                       </Stack>
-                      {t.summary && <Text type="supporting" size="sm" color="secondary">{t.summary}</Text>}
-                      {t.approvalId && (
-                        <Text type="code" size="xsm" color="secondary">Linked approval: {t.approvalId}</Text>
-                      )}
-                    </Stack>
-                  </Card>
-                ))
+                    </Card>
+                  );
+                })
               )}
             </Stack>
           </Card>
@@ -444,6 +508,8 @@ export function AutomationSection({
                     { value: 'site_crawl', label: 'Multi-page site crawl' },
                     { value: 'site_audit', label: 'Homepage technical audit' },
                     { value: 'ai_visibility_probe', label: 'AI visibility probe' },
+                    { value: 'rank_check', label: 'Scheduled SERP rank check (DataForSEO)' },
+                    { value: 'report_generate', label: 'Scheduled white-label executive report' },
                   ]}
                 />
                 <Selector
@@ -505,16 +571,27 @@ export function AutomationSection({
           {benchmark && (
             <Card padding={4}>
               <Stack direction="vertical" gap={3}>
+                <Banner
+                  status="info"
+                  title="Synthetic algorithm benchmark"
+                  description={
+                    benchmarkMeta?.provenanceNotice ??
+                    'Synthetic benchmark using deterministic reward models — distinct from live verified customer outcomes.'
+                  }
+                />
                 <Stack direction="horizontal" justify="between" align="center" wrap="wrap" gap={2}>
                   <Stack direction="vertical" gap={0.5}>
                     <Text type="large" size="base" weight="medium">
-                      Adaptive UCB1 vs fixed-rule benchmark ({benchmark.rounds} rounds)
+                      Adaptive UCB1 vs fixed-rule benchmark ({benchmark.rounds} synthetic rounds)
                     </Text>
                     <Text type="supporting" size="sm" color="secondary">
                       Deterministic comparison of contextual strategy selection against a static playbook across Perplexity, ChatGPT, and Gemini.
                     </Text>
                   </Stack>
-                  <Token label={benchmark.adaptiveOutperformedFixed ? 'Adaptive outperforms fixed' : 'Baseline'} size="sm" />
+                  <Stack direction="horizontal" gap={1}>
+                    <Token label="Synthetic benchmark" size="sm" />
+                    <Token label={benchmark.adaptiveOutperformedFixed ? 'Adaptive outperforms fixed' : 'Baseline'} size="sm" />
+                  </Stack>
                 </Stack>
                 <Grid columns={4} gap={3}>
                   <StatMetric label="Adaptive cumulative lift" value={`+${benchmark.adaptiveCumulativeLift.toFixed(2)}`} comparison={`Fixed baseline: +${benchmark.fixedRuleCumulativeLift.toFixed(2)}`} />
@@ -618,16 +695,48 @@ export function ReportsSection({
     URL.revokeObjectURL(url);
   }
 
+  async function handleGeneratePdfReport() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await signalApi.generateReport(data.project.id, { format: 'pdf', dataset: 'executive' });
+      setNotice({ status: 'info', text: `Generated binary PDF report "${res.report.title}".` });
+      window.open(res.downloadUrl, '_blank', 'noopener,noreferrer');
+      await loadReports();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to generate PDF report.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleGenerateHtmlReport() {
     setBusy(true);
     setNotice(null);
     try {
       const res = await signalApi.generateReport(data.project.id, { format: 'html', dataset: 'executive' });
-      setNotice({ status: 'info', text: `Generated white-label report "${res.report.title}". Ready for print-to-PDF or download.` });
-      openHtmlPrintPreview(res.payloadText);
+      setNotice({ status: 'info', text: `Generated white-label HTML report "${res.report.title}".` });
+      if (res.payloadText) openHtmlPrintPreview(res.payloadText);
       await loadReports();
     } catch (err) {
       setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to generate HTML report.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleScheduleWeeklyReport() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await signalApi.createSchedule(data.project.id, {
+        jobType: 'report_generate',
+        everyMinutes: 10080,
+        payload: { format: 'pdf', dataset: 'executive' },
+      });
+      setNotice({ status: 'info', text: 'Scheduled recurring weekly white-label PDF executive report.' });
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to schedule weekly report.' });
     } finally {
       setBusy(false);
     }
@@ -638,7 +747,7 @@ export function ReportsSection({
     setNotice(null);
     try {
       const res = await signalApi.generateReport(data.project.id, { format: 'csv', dataset: csvDataset });
-      downloadFile(`${data.project.slug}-${csvDataset}.csv`, res.payloadText, 'text/csv;charset=utf-8');
+      downloadFile(`${data.project.slug}-${csvDataset}.csv`, res.payloadText ?? '', 'text/csv;charset=utf-8');
       setNotice({ status: 'info', text: `Exported ${csvDataset} dataset as RFC-4180 CSV.` });
       await loadReports();
     } catch (err) {
@@ -660,7 +769,7 @@ export function ReportsSection({
       });
       setNotice({
         status: 'info',
-        text: `Prospect audit complete (${res.audit.readinessScore}/100 readiness, ${res.audit.defects.length} defects). White-label report opened for PDF export.`,
+        text: `Prospect audit complete (${res.audit.readinessScore}/100 readiness, ${res.audit.defects.length} defects). White-label report opened for review.`,
       });
       openHtmlPrintPreview(res.html);
       await loadReports();
@@ -721,9 +830,15 @@ export function ReportsSection({
           <Stack direction="vertical" gap={3}>
             <Text type="large" size="base" weight="medium">White-label executive report</Text>
             <Text type="supporting" size="sm" color="secondary">
-              Generates a print-ready HTML/PDF client report using your agency branding, verified KPIs, prioritised opportunities, and grouped technical defects.
+              Generates a downloadable binary PDF or print-ready HTML client report using your agency branding, verified KPIs, prioritised opportunities, and grouped technical defects.
             </Text>
-            <Button label={busy ? 'Building…' : 'Generate & preview PDF report'} variant="primary" isDisabled={busy} onClick={() => void handleGenerateHtmlReport()} />
+            <Stack direction="vertical" gap={2}>
+              <Button label={busy ? 'Building…' : 'Download PDF report'} variant="primary" isDisabled={busy} onClick={() => void handleGeneratePdfReport()} />
+              <Stack direction="horizontal" gap={2} wrap="wrap">
+                <Button label="Preview HTML report" variant="secondary" size="sm" isDisabled={busy} onClick={() => void handleGenerateHtmlReport()} />
+                <Button label="Schedule weekly report" variant="ghost" size="sm" isDisabled={busy} onClick={() => void handleScheduleWeeklyReport()} />
+              </Stack>
+            </Stack>
           </Stack>
         </Card>
 
@@ -764,11 +879,16 @@ export function ReportsSection({
       <Card padding={4}>
         <Stack direction="vertical" gap={3}>
           <Stack direction="horizontal" justify="between" align="center" wrap="wrap" gap={2}>
-            <Text type="large" size="base" weight="medium">OVELIO revenue attribution & ROI</Text>
+            <Stack direction="vertical" gap={0.5}>
+              <Text type="large" size="base" weight="medium">OVELIO revenue attribution & compute ratio</Text>
+              <Text type="supporting" size="xsm" color="secondary">
+                Attributed revenue reflects tracked referral and CRM events; it is distinct from incremental profit.
+              </Text>
+            </Stack>
             <Stack direction="horizontal" gap={1.5}>
               <Token label={`Attributed: ${formatMoneyGbp(data.kpis.attributedRevenueCents)}`} size="sm" />
               <Token label={`Compute spend: ${formatCostPence(data.kpis.monthlySpendCents)}`} size="sm" />
-              <Token label={`Return ratio: ${roiRatio}`} size="sm" />
+              <Token label={`Attribution / spend: ${roiRatio}`} size="sm" />
             </Stack>
           </Stack>
           <Grid columns={5} gap={2}>
@@ -885,6 +1005,7 @@ export function SettingsSection({
 
   // Branding & tenant state
   const [tenant, setTenant] = useState<Awaited<ReturnType<typeof signalApi.getTenant>>['tenant'] | null>(null);
+  const [license, setLicense] = useState<Awaited<ReturnType<typeof signalApi.getTenant>>['tenant']['license'] | null>(null);
   const [brandName, setBrandName] = useState('SIGNAL Search Intelligence');
   const [reportFooter, setReportFooter] = useState('Generated by SIGNAL · Evidence-led Search Intelligence');
 
@@ -899,6 +1020,7 @@ export function SettingsSection({
         authApi.listTokens().catch(() => ({ tokens: [] })),
       ]);
       setTenant(tRes.tenant);
+      setLicense(tRes.tenant.license ?? null);
       if (tRes.tenant.whiteLabelBrand?.brandName) setBrandName(tRes.tenant.whiteLabelBrand.brandName);
       if (tRes.tenant.whiteLabelBrand?.reportFooter) setReportFooter(tRes.tenant.whiteLabelBrand.reportFooter);
       setMembers(mRes.members);
@@ -930,6 +1052,36 @@ export function SettingsSection({
       await onRefreshIntegrations();
     } catch (err) {
       setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to save credential.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleTestIntegration(provider: string) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await signalApi.testIntegration(provider);
+      setNotice({
+        status: res.ok ? 'info' : 'error',
+        text: `${provider}: ${res.message} (${res.latencyMs}ms)`,
+      });
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : `Connection test failed for ${provider}.` });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRevokeSecret(provider: string, keyName: string) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await signalApi.revokeSecret(provider, keyName);
+      setNotice({ status: 'info', text: `Revoked encrypted credential for ${provider}.` });
+      await onRefreshIntegrations();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : `Unable to revoke ${provider} credential.` });
     } finally {
       setBusy(false);
     }
@@ -1039,7 +1191,7 @@ export function SettingsSection({
         <SegmentedControlItem value="members" label="Members & RBAC" />
         <SegmentedControlItem value="tokens" label="API tokens" />
         <SegmentedControlItem value="branding" label="White-label & views" />
-        <SegmentedControlItem value="workspace" label="Projects, backup & audit" />
+        <SegmentedControlItem value="workspace" label="Projects, license & backup" />
       </SegmentedControl>
 
       {notice && (
@@ -1111,12 +1263,30 @@ export function SettingsSection({
               <Grid columns={3} gap={2}>
                 {integrations.map((item) => (
                   <Card key={item.provider} padding={3}>
-                    <Stack direction="vertical" gap={1}>
+                    <Stack direction="vertical" gap={2}>
                       <Stack direction="horizontal" justify="between" align="center" gap={1}>
                         <Text type="body" size="sm" weight="semibold">{item.name}</Text>
                         <Token label={item.configured ? 'Configured' : 'Unset'} size="sm" />
                       </Stack>
                       <Text type="supporting" size="xsm" color="secondary">{item.category.replace(/_/g, ' ')}</Text>
+                      <Stack direction="horizontal" gap={1.5}>
+                        <Button
+                          label="Test"
+                          variant="secondary"
+                          size="sm"
+                          isDisabled={busy}
+                          onClick={() => void handleTestIntegration(item.provider)}
+                        />
+                        {item.configured && (
+                          <Button
+                            label="Revoke"
+                            variant="ghost"
+                            size="sm"
+                            isDisabled={busy}
+                            onClick={() => void handleRevokeSecret(item.provider, item.keyName)}
+                          />
+                        )}
+                      </Stack>
                     </Stack>
                   </Card>
                 ))}
@@ -1316,9 +1486,22 @@ export function SettingsSection({
 
             <Card padding={4}>
               <Stack direction="vertical" gap={3}>
-                <Text type="large" size="base" weight="medium">Customer-owned data & backup</Text>
+                <Text type="large" size="base" weight="medium">Perpetual license & customer-owned backup</Text>
+                {license && (
+                  <Stack direction="vertical" gap={1}>
+                    <Stack direction="horizontal" gap={1.5} wrap="wrap">
+                      <Token label={`Tier: ${license.tier}`} size="sm" />
+                      <Token label={license.valid ? 'Offline verified' : 'Invalid key'} size="sm" />
+                      <Token label={`Projects: ${projects.length}/${license.maxProjects}`} size="sm" />
+                      <Token label={`Members: up to ${license.maxMembers}`} size="sm" />
+                    </Stack>
+                    <Text type="supporting" size="xsm" color="secondary">
+                      {license.reason ?? 'Perpetual offline license verified.'} No vendor phone-home or license lock-out.
+                    </Text>
+                  </Stack>
+                )}
                 <Text type="supporting" size="sm" color="secondary">
-                  Export a SHA-256 checksum-verified JSON snapshot of your entire tenant workspace, or self-host via Docker Compose with perpetual licensing.
+                  Export a SHA-256 checksum-verified JSON snapshot of your entire tenant workspace, or self-host via Docker Compose.
                 </Text>
                 <Button label={busy ? 'Exporting…' : 'Export verified JSON backup'} variant="secondary" isDisabled={busy} onClick={() => void handleExportBackup()} />
               </Stack>

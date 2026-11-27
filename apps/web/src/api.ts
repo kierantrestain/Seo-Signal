@@ -76,7 +76,7 @@ export type AutomationTaskRecord = {
   allowedTools: string[];
   steps: Array<{ step: number; tool: string; summary: string }>;
   summary: string | null;
-  evidence: Array<{ source: string; detail: string }>;
+  evidence: Array<{ source?: string; type?: string; detail: string }>;
   approvalId: string | null;
   costCents: number;
   requestedBy: string;
@@ -448,10 +448,28 @@ export const signalApi = {
     apiFetch<{ discovery: SiteDiscovery }>('/api/onboarding/discover', { method: 'POST', body: JSON.stringify({ url, language }) }),
   completeOnboarding: (payload: OnboardingPayload) =>
     apiFetch<OnboardingResult>('/api/onboarding/complete', { method: 'POST', body: JSON.stringify(payload) }),
-  getTenant: () => apiFetch<{ tenant: { id: string; name: string; slug: string; licenseTier: string; licenseKeyMasked: string; whiteLabelBrand?: { brandName?: string; accentHex?: string; reportFooter?: string } } }>('/api/tenant'),
+  getTenant: () =>
+    apiFetch<{
+      tenant: {
+        id: string;
+        name: string;
+        slug: string;
+        licenseTier: string;
+        licenseKeyMasked: string;
+        whiteLabelBrand?: { brandName?: string; accentHex?: string; reportFooter?: string };
+        license?: { tier: string; maxProjects: number; maxMembers: number; whiteLabelReports: boolean; perpetual: boolean; valid: boolean; reason?: string };
+      };
+    }>('/api/tenant'),
   updateBranding: (payload: { brandName: string; accentHex?: string; reportFooter: string }) =>
     apiFetch('/api/tenant/branding', { method: 'PATCH', body: JSON.stringify(payload) }),
   getIntegrationsStatus: () => apiFetch<{ integrations: IntegrationStatusItem[] }>('/api/integrations/status'),
+  testIntegration: (provider: string, endpointUrl?: string) =>
+    apiFetch<{ provider: string; ok: boolean; status: string; httpStatus?: number; latencyMs: number; message: string }>(
+      `/api/integrations/${provider}/test`,
+      { method: 'POST', body: JSON.stringify({ endpointUrl }) },
+    ),
+  revokeSecret: (provider: string, keyName: string) =>
+    apiFetch<{ revoked: boolean }>(`/api/secrets/${provider}/${keyName}`, { method: 'DELETE' }),
   listProjects: () => apiFetch<{ projects: ProjectRecord[] }>('/api/projects'),
   createProject: (payload: { name: string; primaryDomain: string; market: string; monthlyBudgetCents: number; benchmarkOptIn: boolean }) =>
     apiFetch<{ project: ProjectRecord }>('/api/projects', { method: 'POST', body: JSON.stringify(payload) }),
@@ -512,8 +530,10 @@ export const signalApi = {
       `/api/projects/${projectId}/audits`,
       { method: 'POST', body: JSON.stringify(payload) },
     ),
+  getCrawls: (projectId: string) =>
+    apiFetch<{ crawls: CrawlRunRecord[]; diffFromPrevious: { resolvedIssueCodes: string[]; newIssueCodes: string[]; readinessDelta: number } | null }>(`/api/projects/${projectId}/crawls`),
   runSiteCrawl: (projectId: string, payload: { seedUrl?: string; maxPages?: number }) =>
-    apiFetch<{ crawl: CrawlRunRecord; pages: number }>(`/api/projects/${projectId}/crawls`, { method: 'POST', body: JSON.stringify(payload) }),
+    apiFetch<{ crawl: CrawlRunRecord; pages: number; opportunitiesGenerated?: number }>(`/api/projects/${projectId}/crawls`, { method: 'POST', body: JSON.stringify(payload) }),
   runLighthouse: (projectId: string, url: string, strategy: 'mobile' | 'desktop' = 'mobile') =>
     apiFetch<{ lighthouse: { url: string; strategy: string; performanceScore: number | null; accessibilityScore: number | null; bestPracticesScore: number | null; seoScore: number | null; lcpMs: number | null; cls: number | null; inpMs: number | null } }>(
       `/api/projects/${projectId}/audits/lighthouse`,
@@ -546,6 +566,15 @@ export const signalApi = {
   // Opportunities
   generateOpportunities: (projectId: string) =>
     apiFetch<{ generated: OverviewResponse['opportunities'] }>(`/api/projects/${projectId}/opportunities/generate`, { method: 'POST', body: JSON.stringify({}) }),
+  updateOpportunity: (
+    projectId: string,
+    opportunityId: string,
+    payload: { status?: string; priorityScore?: number; assignedTo?: string; outcomeNote?: string },
+  ) =>
+    apiFetch<{ opportunity: OverviewResponse['opportunities'][number] }>(
+      `/api/projects/${projectId}/opportunities/${opportunityId}`,
+      { method: 'PATCH', body: JSON.stringify(payload) },
+    ),
 
   // Content & Publishing Connectors
   listContent: (projectId: string) =>
@@ -564,6 +593,17 @@ export const signalApi = {
         diff: Array<{ type: 'unchanged' | 'added' | 'removed'; text: string }>;
       }>;
     }>(`/api/projects/${projectId}/content`),
+  generateContentBrief: (projectId: string, payload: { targetQuery?: string; targetUrl?: string; opportunityId?: string }) =>
+    apiFetch<{
+      draft: {
+        title: string;
+        targetUrl: string;
+        targetQuery: string;
+        bodyMarkdown: string;
+        sourceEvidenceText: string;
+        factualGate: { passed: boolean; score: number; issues: Array<{ code: string; message: string }> };
+      };
+    }>(`/api/projects/${projectId}/content/generate-brief`, { method: 'POST', body: JSON.stringify(payload) }),
   createContent: (projectId: string, payload: { title: string; targetUrl: string; targetQuery: string; bodyMarkdown: string; sourceEvidenceText: string }) =>
     apiFetch(`/api/projects/${projectId}/content`, { method: 'POST', body: JSON.stringify(payload) }),
   updateContent: (
@@ -581,8 +621,17 @@ export const signalApi = {
     apiFetch<{ rollback: { rolledBack: boolean; details: string } }>(`/api/approvals/${approvalId}/rollback-external`, { method: 'POST', body: JSON.stringify({}) }),
 
   // Automation, Schedules, Loop & Adaptive Benchmark
-  runSpecialistTask: (projectId: string, payload: { agentId: string; prompt: string; title?: string }) =>
-    apiFetch<{ task: AutomationTaskRecord }>(`/api/projects/${projectId}/automation/tasks`, { method: 'POST', body: JSON.stringify(payload) }),
+  runSpecialistTask: (projectId: string, payload: { agentId: string; prompt: string; title?: string; opportunityId?: string }) =>
+    apiFetch<{
+      task: AutomationTaskRecord;
+      execution?: {
+        status: string;
+        summary: string;
+        artifacts: { opportunityIds: string[]; documentId: string | null; approvalId: string | null; reportId: string | null };
+      };
+    }>(`/api/projects/${projectId}/automation/tasks`, { method: 'POST', body: JSON.stringify(payload) }),
+  cancelAutomationTask: (taskId: string) =>
+    apiFetch<{ task: AutomationTaskRecord }>(`/api/automation/tasks/${taskId}/cancel`, { method: 'POST', body: JSON.stringify({}) }),
   listSchedules: (projectId: string) => apiFetch<{ schedules: ScheduleRecord[] }>(`/api/projects/${projectId}/schedules`),
   createSchedule: (projectId: string, payload: { jobType: string; everyMinutes: number; payload?: Record<string, unknown> }) =>
     apiFetch<{ schedule: ScheduleRecord }>(`/api/projects/${projectId}/schedules`, { method: 'POST', body: JSON.stringify(payload) }),
@@ -607,6 +656,8 @@ export const signalApi = {
     }>(`/api/projects/${projectId}/intelligence/run-loop`, { method: 'POST', body: JSON.stringify(payload) }),
   getAdaptiveBenchmark: () =>
     apiFetch<{
+      isSyntheticBenchmark?: boolean;
+      provenanceNotice?: string;
       benchmark: {
         rounds: number;
         adaptiveCumulativeLift: number;
@@ -632,8 +683,8 @@ export const signalApi = {
   // Reports & Revenue
   listReports: (projectId: string) =>
     apiFetch<{ reports: Array<{ id: string; reportType: string; format: string; title: string; targetUrl: string | null; createdAt: string }> }>(`/api/projects/${projectId}/reports`),
-  generateReport: (projectId: string, payload: { format: 'html' | 'csv'; dataset: 'executive' | 'keywords' | 'audits' | 'visibility' | 'opportunities' | 'revenue' }) =>
-    apiFetch<{ report: { id: string; title: string; format: string; reportType: string; createdAt: string }; payloadText: string }>(
+  generateReport: (projectId: string, payload: { format: 'html' | 'csv' | 'pdf'; dataset: 'executive' | 'keywords' | 'audits' | 'visibility' | 'opportunities' | 'revenue' }) =>
+    apiFetch<{ report: { id: string; title: string; format: string; reportType: string; createdAt: string }; payloadText?: string; downloadUrl: string }>(
       `/api/projects/${projectId}/reports/generate`,
       { method: 'POST', body: JSON.stringify(payload) },
     ),
