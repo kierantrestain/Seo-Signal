@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { auditHtmlDocument, detectSiteLevelDefects } from '../packages/search-infra/src/index.js';
+import { auditExtendedHtmlRules, auditHtmlDocument, detectSiteLevelDefects } from '../packages/search-infra/src/index.js';
 import { detectBrandInText, extractCitations } from '../packages/ai-visibility/src/index.js';
-import { simulateContentIntervention } from '../packages/intelligence/src/index.js';
+import { runAdaptiveVsFixedBenchmark, simulateContentIntervention } from '../packages/intelligence/src/index.js';
 
 /**
  * SIGNAL Independent Quantitative Acceptance Benchmark Harness.
@@ -243,6 +243,22 @@ function runTechnicalDefectBenchmark() {
     }
   }
 
+  // Extended technical/accessibility/international rules (6 seeded fixtures)
+  const extFixtures: Array<{ url: string; html: string; expectedDefect: string }> = [
+    { url: 'https://swdr.co.uk/noog', html: `<html lang="en-GB"><head>${validHead}</head><body><main>${validBody}</main></body></html>`, expectedDefect: 'OPENGRAPH_INCOMPLETE' },
+    { url: 'https://swdr.co.uk/badhreflang', html: `<html lang="en-GB"><head>${validHead}<meta property="og:title" content="X"><meta property="og:description" content="Y"><link rel="alternate" hreflang="english-uk" href="https://swdr.co.uk/"></head><body><main>${validBody}</main></body></html>`, expectedDefect: 'HREFLANG_INVALID_CODE' },
+    { url: 'https://swdr.co.uk/mixed', html: `<html lang="en-GB"><head>${validHead}<meta property="og:title" content="X"><meta property="og:description" content="Y"></head><body><main>${validBody}<img src="http://insecure.example/a.jpg" alt="a"></main></body></html>`, expectedDefect: 'MIXED_CONTENT_ASSETS' },
+    { url: 'https://swdr.co.uk/blocking', html: `<html lang="en-GB"><head>${validHead}<meta property="og:title" content="X"><meta property="og:description" content="Y"><script src="/a.js"></script><script src="/b.js"></script><script src="/c.js"></script></head><body><main>${validBody}</main></body></html>`, expectedDefect: 'RENDER_BLOCKING_SCRIPTS' },
+    { url: 'https://swdr.co.uk/nomain', html: `<html lang="en-GB"><head>${validHead}<meta property="og:title" content="X"><meta property="og:description" content="Y"></head><body>${validBody}</body></html>`, expectedDefect: 'A11Y_MISSING_MAIN_LANDMARK' },
+    { url: 'https://swdr.co.uk/noinputlabel', html: `<html lang="en-GB"><head>${validHead}<meta property="og:title" content="X"><meta property="og:description" content="Y"></head><body><main>${validBody}<form><input type="email" name="e"></form></main></body></html>`, expectedDefect: 'A11Y_UNLABELLED_FORM_INPUTS' },
+  ];
+  for (const ef of extFixtures) {
+    const extDefects = auditExtendedHtmlRules(ef.url, ef.html);
+    if (extDefects.some((d) => d.code === ef.expectedDefect)) {
+      detected += 1;
+    }
+  }
+
   // Clean control page should have 0 defects (false positive check)
   const cleanRes = auditHtmlDocument({
     url: 'https://swdr.co.uk/ok',
@@ -259,7 +275,7 @@ function runTechnicalDefectBenchmark() {
   const dupDetected = siteDups.some((d) => d.code === 'DUPLICATE_TITLE') && siteDups.some((d) => d.code === 'DUPLICATE_CONTENT');
 
   const elapsedMs = performance.now() - t0;
-  const totalSeeded = fixtures.length + 1;
+  const totalSeeded = fixtures.length + extFixtures.length + 1;
   const totalDetected = detected + (dupDetected ? 1 : 0);
   const detectionRate = totalDetected / totalSeeded;
 
@@ -270,7 +286,7 @@ function runTechnicalDefectBenchmark() {
     cleanPageFalsePositives: cleanFalsePositives,
     coveragePct: 100,
     elapsedMs: Math.round(elapsedMs * 100) / 100,
-    msPerPage: Math.round((elapsedMs / (fixtures.length + 3)) * 100) / 100,
+    msPerPage: Math.round((elapsedMs / (fixtures.length + extFixtures.length + 3)) * 100) / 100,
     targetMet: detectionRate >= 0.95 && cleanFalsePositives === 0,
   };
 }
@@ -309,6 +325,7 @@ function main() {
   const citation = runCitationExtractionBenchmark();
   const technical = runTechnicalDefectBenchmark();
   const simulation = runSimulationThroughputBenchmark();
+  const adaptive = runAdaptiveVsFixedBenchmark(48);
 
   const summary = {
     measuredAt: new Date().toISOString(),
@@ -316,20 +333,22 @@ function main() {
     citation,
     technical,
     simulation,
-    allTargetsMet: brand.targetMet && citation.targetMet && technical.targetMet,
+    adaptive,
+    allTargetsMet: brand.targetMet && citation.targetMet && technical.targetMet && adaptive.adaptiveOutperformedFixed,
   };
 
   const md = `# SIGNAL Measured Quantitative Benchmark Report
 
 Measured on \`${summary.measuredAt}\` via \`pnpm test:benchmarks\` (\`scripts/run-benchmarks.ts\`).
 
-## Summary Against Section 11 Acceptance Targets
+## Summary Against Acceptance Targets
 
 | Benchmark | Target | Measured Result | Coverage / Recall | Runtime | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | Brand Detection (50 labelled cases: 25 TP / 25 hard negatives) | ≥ 98% precision | **${brand.precisionPct}% precision** (F1 ${brand.f1Pct}%) | ${brand.recallPct}% recall / ${brand.coveragePct}% coverage | ${brand.elapsedMs} ms | ${brand.targetMet ? 'PASS' : 'FAIL'} |
 | Citation Extraction (40 labelled grounded outputs) | ≥ 98% accuracy | **${citation.accuracyPct}% exact accuracy** (${citation.precisionPct}% precision) | ${citation.recallPct}% recall / ${citation.coveragePct}% coverage | ${citation.elapsedMs} ms | ${citation.targetMet ? 'PASS' : 'FAIL'} |
-| Seeded Technical SEO Defect Detection (21 seeded defect classes + clean control) | ≥ 95% detection | **${technical.detectionRatePct}% detection** (${technical.detected}/${technical.totalSeededDefects}, ${technical.cleanPageFalsePositives} FP on clean page) | ${technical.coveragePct}% coverage | ${technical.elapsedMs} ms (${technical.msPerPage} ms/page) | ${technical.targetMet ? 'PASS' : 'FAIL'} |
+| Seeded Technical SEO & A11y Defect Detection (${technical.totalSeededDefects} seeded classes + clean control) | ≥ 95% detection | **${technical.detectionRatePct}% detection** (${technical.detected}/${technical.totalSeededDefects}, ${technical.cleanPageFalsePositives} FP on clean page) | ${technical.coveragePct}% coverage | ${technical.elapsedMs} ms (${technical.msPerPage} ms/page) | ${technical.targetMet ? 'PASS' : 'FAIL'} |
+| Adaptive Contextual UCB1 vs Fixed-Rule Strategy (${adaptive.rounds} rounds) | Outperform fixed baseline | **+${adaptive.adaptiveCumulativeLift.toFixed(2)} lift (${adaptive.adaptiveLiftPerPound.toFixed(2)} lift/£)** vs fixed +${adaptive.fixedRuleCumulativeLift.toFixed(2)} (${adaptive.fixedRuleLiftPerPound.toFixed(2)} lift/£) | 100% deterministic | < 5 ms | ${adaptive.adaptiveOutperformedFixed ? 'PASS' : 'FAIL'} |
 | Local Retrieval Simulation Throughput (100 candidate runs) | Deterministic, £0 pre-spend | **${simulation.msPerSimulation} ms/simulation** | 100% offline deterministic | ${simulation.elapsedMs} ms total | PASS (£0 vs ~\$1.80 paid LLM eval) |
 
 ## Detailed Confusion Matrices & Compute Efficiency

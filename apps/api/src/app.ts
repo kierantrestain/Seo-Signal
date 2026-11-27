@@ -7,7 +7,10 @@ import {
   and,
   approvals,
   auditLogs,
+  automationTasks,
+  backlinks,
   contentDocuments,
+  crawlRuns,
   desc,
   encryptedSecrets,
   decryptSecret,
@@ -22,6 +25,7 @@ import {
   pageAudits,
   projects,
   prompts,
+  publishConnectors,
   restoreTenantBackup,
   revenueEvents,
   strategyMemory,
@@ -46,6 +50,7 @@ import {
 } from './job-runtime.js';
 import { measureExperimentOutcome } from './outcomes.js';
 import { httpError, registerAuth, requirePermission } from './auth.js';
+import { registerCompletionRoutes } from './completion-routes.js';
 import {
   analyzeServerLogs,
   auditHtmlDocument,
@@ -72,9 +77,9 @@ import {
 import {
   auditAgentCommerceReadiness,
   computeLineDiff,
+  EXECUTABLE_WORKFORCE,
   generateEvidenceLedBrief,
   normalizeOvelioEvent,
-  SIGNAL_WORKFORCE_AGENTS,
 } from '@signal/content-execution';
 
 declare module 'fastify' {
@@ -406,7 +411,22 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
     if (!project) return reply.code(404).send({ error: 'Project not found' });
 
-    const [kwRows, obsRows, auditRows, oppRows, expRows, apprRows, revRows, stratRows, jobRows] = await Promise.all([
+    const [
+      kwRows,
+      obsRows,
+      auditRows,
+      oppRows,
+      expRows,
+      apprRows,
+      revRows,
+      stratRows,
+      jobRows,
+      crawlRows,
+      promptRows,
+      connectorRows,
+      taskRows,
+      backlinkRows,
+    ] = await Promise.all([
       db.select().from(keywords).where(and(eq(keywords.tenantId, req.tenantCtx.tenantId), eq(keywords.projectId, projectId))),
       db
         .select()
@@ -428,6 +448,39 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       db.select().from(revenueEvents).where(and(eq(revenueEvents.tenantId, req.tenantCtx.tenantId), eq(revenueEvents.projectId, projectId))),
       db.select().from(strategyMemory).where(eq(strategyMemory.tenantId, req.tenantCtx.tenantId)),
       db.select().from(jobs).where(and(eq(jobs.tenantId, req.tenantCtx.tenantId), eq(jobs.projectId, projectId))),
+      db
+        .select()
+        .from(crawlRuns)
+        .where(and(eq(crawlRuns.tenantId, req.tenantCtx.tenantId), eq(crawlRuns.projectId, projectId)))
+        .orderBy(desc(crawlRuns.startedAt))
+        .limit(10),
+      db
+        .select()
+        .from(prompts)
+        .where(and(eq(prompts.tenantId, req.tenantCtx.tenantId), eq(prompts.projectId, projectId)))
+        .orderBy(desc(prompts.createdAt)),
+      db
+        .select({
+          id: publishConnectors.id,
+          kind: publishConnectors.kind,
+          name: publishConnectors.name,
+          config: publishConnectors.config,
+          enabled: publishConnectors.enabled,
+          lastVerifiedAt: publishConnectors.lastVerifiedAt,
+          createdAt: publishConnectors.createdAt,
+        })
+        .from(publishConnectors)
+        .where(and(eq(publishConnectors.tenantId, req.tenantCtx.tenantId), eq(publishConnectors.projectId, projectId))),
+      db
+        .select()
+        .from(automationTasks)
+        .where(and(eq(automationTasks.tenantId, req.tenantCtx.tenantId), eq(automationTasks.projectId, projectId)))
+        .orderBy(desc(automationTasks.createdAt))
+        .limit(25),
+      db
+        .select({ id: backlinks.id })
+        .from(backlinks)
+        .where(and(eq(backlinks.tenantId, req.tenantCtx.tenantId), eq(backlinks.projectId, projectId))),
     ]);
 
     const visibilitySummary = summarizeVisibilityObservations(
@@ -477,20 +530,26 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
         attributedRevenueCents: totalRevenueCents,
         monthlySpendCents: project.monthlySpendCents,
         monthlyBudgetCents: project.monthlyBudgetCents,
+        backlinksCount: backlinkRows.length,
+        trackedPromptsCount: promptRows.length,
       },
       visibilitySummary,
       keywordClusters: clusterKeywordsDeterministically(kwRows),
       keywords: kwRows,
       observations: obsRows,
       audits: auditRows,
+      crawls: crawlRows,
+      prompts: promptRows,
       opportunities: oppRows,
       experiments: expRows,
       approvals: apprRows,
+      connectors: connectorRows,
+      automationTasks: taskRows,
       revenueEvents: revRows,
       strategies: stratRows,
       jobs: jobRows,
       knowledgeGraph,
-      workforce: SIGNAL_WORKFORCE_AGENTS,
+      workforce: EXECUTABLE_WORKFORCE,
       engines: Object.values(ENGINE_CAPABILITIES),
     };
   });
@@ -1348,6 +1407,8 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       .limit(100);
     return { auditLogs: rows };
   });
+
+  registerCompletionRoutes(app, { db, masterKey, recordAudit });
 
   return app;
 }

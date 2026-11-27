@@ -1,0 +1,1344 @@
+import React, { useEffect, useState } from 'react';
+import { Banner } from '@astryxdesign/core/Banner';
+import { Button } from '@astryxdesign/core/Button';
+import { Card } from '@astryxdesign/core/Card';
+import { Divider } from '@astryxdesign/core/Divider';
+import { EmptyState } from '@astryxdesign/core/EmptyState';
+import { Grid } from '@astryxdesign/core/Grid';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
+import { Selector } from '@astryxdesign/core/Selector';
+import { Stack } from '@astryxdesign/core/Stack';
+import { Table, type TableColumn } from '@astryxdesign/core/Table';
+import { Text } from '@astryxdesign/core/Text';
+import { TextArea } from '@astryxdesign/core/TextArea';
+import { TextInput } from '@astryxdesign/core/TextInput';
+import { Token } from '@astryxdesign/core/Token';
+import {
+  authApi,
+  formatCostPence,
+  formatMoneyGbp,
+  signalApi,
+  type IntegrationStatusItem,
+  type OverviewResponse,
+  type ProjectRecord,
+  type SavedViewRecord,
+  type ScheduleRecord,
+} from '../api.js';
+import { OriginToken, StatMetric } from '../components/SignalPrimitives.js';
+
+// ============================================================================
+// 7. AUTOMATION SECTION (Central Assistant + 6 Specialists, Approvals, Schedules, Lab, Memory)
+// ============================================================================
+type AutomationTab = 'workforce' | 'approvals' | 'lab' | 'schedules' | 'memory';
+
+export function AutomationSection({
+  data,
+  labPrefill,
+  onRefresh,
+}: {
+  data: OverviewResponse;
+  labPrefill?: { query: string; baselineText?: string } | null;
+  onRefresh: () => Promise<void>;
+}) {
+  const [tab, setTab] = useState<AutomationTab>('workforce');
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<{ status: 'info' | 'error'; text: string } | null>(null);
+
+  // Workforce state
+  const [selectedAgent, setSelectedAgent] = useState('signal_assistant');
+  const [assistantPrompt, setAssistantPrompt] = useState('');
+
+  // Approval publish state
+  const [decisionNote, setDecisionNote] = useState('Reviewed evidence and verified factual fidelity.');
+
+  // 10-Stage Optimisation Lab state
+  const [loopQuery, setLoopQuery] = useState(data.observations[0]?.query ?? 'how much does a CCTV drain survey cost in the UK');
+  const [loopEngine, setLoopEngine] = useState('perplexity');
+  const [loopBaseline, setLoopBaseline] = useState('We provide drain surveys across the region. Contact us for a quote.');
+  const [loopCandidate, setLoopCandidate] = useState(
+    'Residential CCTV drain surveys in Kent start from £195 with a same-day WRc MSCC5 video report and fixed-fee repair quote.',
+  );
+  const [loopEvidence, setLoopEvidence] = useState(
+    'Residential CCTV drain surveys in Kent start from £195 with a same-day WRc MSCC5 video report and fixed-fee repair quote.',
+  );
+  const [loopTrace, setLoopTrace] = useState<Awaited<ReturnType<typeof signalApi.runOptimisationLoop>>['trace'] | null>(null);
+
+  // Schedules state
+  const [schedules, setSchedules] = useState<ScheduleRecord[]>([]);
+  const [schedJobType, setSchedJobType] = useState('site_crawl');
+  const [schedEvery, setSchedEvery] = useState('10080');
+
+  // Adaptive vs Fixed Benchmark & Network state
+  const [benchmark, setBenchmark] = useState<Awaited<ReturnType<typeof signalApi.getAdaptiveBenchmark>>['benchmark'] | null>(null);
+  const [network, setNetwork] = useState<Awaited<ReturnType<typeof signalApi.getBenchmarkNetwork>> | null>(null);
+
+  useEffect(() => {
+    if (labPrefill) {
+      setLoopQuery(labPrefill.query);
+      setTab('lab');
+    }
+  }, [labPrefill]);
+
+  async function loadSchedules() {
+    try {
+      const res = await signalApi.listSchedules(data.project.id);
+      setSchedules(res.schedules);
+    } catch {
+      // ignore on read
+    }
+  }
+
+  useEffect(() => {
+    void loadSchedules();
+    void signalApi.getAdaptiveBenchmark().then((r) => setBenchmark(r.benchmark)).catch(() => undefined);
+    void signalApi.getBenchmarkNetwork().then(setNetwork).catch(() => undefined);
+  }, [data.project.id]);
+
+  async function handleRunAgent(agentId: string, promptText: string) {
+    if (!promptText.trim()) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await signalApi.runSpecialistTask(data.project.id, { agentId, prompt: promptText.trim() });
+      setNotice({
+        status: 'info',
+        text: `${res.task.agentId.replace(/_/g, ' ')} finished (${res.task.status.replace(/_/g, ' ')}): ${res.task.summary ?? 'Task recorded.'}`,
+      });
+      setAssistantPrompt('');
+      await onRefresh();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to execute specialist task.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDecide(approvalId: string, decision: 'approved' | 'rejected' | 'rolled_back') {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await signalApi.decideApproval(approvalId, decision, decisionNote);
+      setNotice({ status: 'info', text: `Approval ${approvalId} marked as ${decision.replace(/_/g, ' ')}.` });
+      await onRefresh();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to update approval.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleExternalPublish(approvalId: string, connectorId?: string | null) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await signalApi.publishApprovalExternal(approvalId, { connectorId: connectorId ?? undefined });
+      setNotice({ status: 'info', text: `Published and verified externally: ${res.receipt.externalUrl}` });
+      await onRefresh();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'External publish failed.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleExternalRollback(approvalId: string) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await signalApi.rollbackApprovalExternal(approvalId);
+      setNotice({ status: 'info', text: `External rollback complete: ${res.rollback.details}` });
+      await onRefresh();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'External rollback failed.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRunLoop() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await signalApi.runOptimisationLoop(data.project.id, {
+        query: loopQuery.trim(),
+        engine: loopEngine,
+        intent: 'commercial',
+        baselineText: loopBaseline,
+        candidateText: loopCandidate,
+        sourceEvidenceText: loopEvidence,
+      });
+      setLoopTrace(res.trace);
+      setNotice({
+        status: 'info',
+        text: res.approvalId
+          ? `10-stage loop passed simulation & factual gates and queued approval ${res.approvalId}.`
+          : '10-stage loop completed. Review gate diagnostics below.',
+      });
+      await onRefresh();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Optimisation loop failed.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAddSchedule() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await signalApi.createSchedule(data.project.id, {
+        jobType: schedJobType,
+        everyMinutes: Math.max(60, Number(schedEvery) || 10080),
+        payload: schedJobType === 'site_crawl' ? { seedUrl: `https://${data.project.primaryDomain}/`, maxPages: 12 } : {},
+      });
+      setNotice({ status: 'info', text: `Created recurring ${schedJobType.replace(/_/g, ' ')} schedule.` });
+      await loadSchedules();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to create schedule.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Stack direction="vertical" gap={5}>
+      <SegmentedControl value={tab} onChange={(v) => setTab(v as AutomationTab)} label="Automation tabs">
+        <SegmentedControlItem value="workforce" label="Assistant & specialists" />
+        <SegmentedControlItem value="approvals" label={`Approvals (${data.kpis.pendingApprovals})`} />
+        <SegmentedControlItem value="lab" label="Optimisation lab" />
+        <SegmentedControlItem value="schedules" label={`Schedules (${schedules.length})`} />
+        <SegmentedControlItem value="memory" label="Strategy memory & benchmark" />
+      </SegmentedControl>
+
+      {notice && (
+        <Banner
+          status={notice.status}
+          title={notice.status === 'error' ? 'Automation notice' : 'Automation updated'}
+          description={notice.text}
+        />
+      )}
+
+      {tab === 'workforce' && (
+        <Stack direction="vertical" gap={4}>
+          <Card padding={4}>
+            <Stack direction="vertical" gap={3}>
+              <Text type="large" size="base" weight="medium">
+                SIGNAL Central Assistant & specialist delegation
+              </Text>
+              <Text type="supporting" size="sm" color="secondary">
+                Ask the Central Assistant in plain English or target any of the six specialists directly. Read tools execute immediately; all write recommendations require human approval.
+              </Text>
+              <Grid columns={3} gap={3}>
+                <Selector
+                  label="Target agent"
+                  value={selectedAgent}
+                  onChange={(v) => { if (typeof v === 'string') setSelectedAgent(v); }}
+                  options={data.workforce.map((a) => ({ value: a.id, label: `${a.name} — ${a.role}` }))}
+                />
+                <TextInput
+                  label="Instruction or objective"
+                  value={assistantPrompt}
+                  onChange={setAssistantPrompt}
+                  placeholder="e.g. Audit technical schema defects and queue fixes"
+                />
+                <Stack justify="end">
+                  <Button
+                    label={busy ? 'Running…' : 'Execute task'}
+                    variant="primary"
+                    isDisabled={busy || !assistantPrompt.trim()}
+                    onClick={() => void handleRunAgent(selectedAgent, assistantPrompt)}
+                  />
+                </Stack>
+              </Grid>
+            </Stack>
+          </Card>
+
+          <Grid columns={3} gap={3}>
+            {data.workforce.map((agent) => (
+              <Card key={agent.id} padding={3}>
+                <Stack direction="vertical" gap={2}>
+                  <Stack direction="horizontal" justify="between" align="center" gap={1}>
+                    <Text type="body" size="sm" weight="semibold">{agent.name}</Text>
+                    <Token label={agent.requiresApprovalForWrites ? 'Approval gated' : 'Read only'} size="sm" />
+                  </Stack>
+                  <Text type="supporting" size="xsm" color="secondary">{agent.role}</Text>
+                  <Stack direction="horizontal" gap={1} wrap="wrap">
+                    {(agent.allowedTools ?? agent.skills ?? []).slice(0, 4).map((t) => (
+                      <Token key={t} label={t.replace(/_/g, ' ')} size="sm" />
+                    ))}
+                  </Stack>
+                  <Button
+                    label={`Run ${agent.name}`}
+                    variant="secondary"
+                    size="sm"
+                    isDisabled={busy}
+                    onClick={() =>
+                      void handleRunAgent(
+                        agent.id,
+                        `Run ${agent.role.toLowerCase()} review for ${data.project.primaryDomain}`,
+                      )
+                    }
+                  />
+                </Stack>
+              </Card>
+            ))}
+          </Grid>
+
+          <Card padding={4}>
+            <Stack direction="vertical" gap={3}>
+              <Text type="large" size="base" weight="medium">
+                Task execution history ({data.automationTasks?.length ?? 0})
+              </Text>
+              <Divider />
+              {(data.automationTasks?.length ?? 0) === 0 ? (
+                <Text type="supporting" size="sm" color="secondary">No specialist tasks executed yet.</Text>
+              ) : (
+                data.automationTasks!.slice(0, 10).map((t) => (
+                  <Card key={t.id} padding={3}>
+                    <Stack direction="vertical" gap={1.5}>
+                      <Stack direction="horizontal" justify="between" align="center" wrap="wrap" gap={2}>
+                        <Text type="body" size="sm" weight="semibold">{t.title}</Text>
+                        <Stack direction="horizontal" gap={1}>
+                          <Token label={t.agentId.replace(/_/g, ' ')} size="sm" />
+                          <Token label={t.status.replace(/_/g, ' ')} size="sm" />
+                        </Stack>
+                      </Stack>
+                      {t.summary && <Text type="supporting" size="sm" color="secondary">{t.summary}</Text>}
+                      {t.approvalId && (
+                        <Text type="code" size="xsm" color="secondary">Linked approval: {t.approvalId}</Text>
+                      )}
+                    </Stack>
+                  </Card>
+                ))
+              )}
+            </Stack>
+          </Card>
+        </Stack>
+      )}
+
+      {tab === 'approvals' && (
+        <Stack direction="vertical" gap={4}>
+          <Card padding={4}>
+            <TextInput
+              label="Decision audit note"
+              value={decisionNote}
+              onChange={setDecisionNote}
+              placeholder="Reason for approving, rejecting, or rolling back"
+            />
+          </Card>
+          {data.approvals.length === 0 ? (
+            <EmptyState title="Approval queue is clear" description="Content drafts, specialist proposals, and optimisation loop changes appear here before execution." />
+          ) : (
+            data.approvals.map((a) => (
+              <Card key={a.id} padding={4}>
+                <Stack direction="vertical" gap={2}>
+                  <Stack direction="horizontal" justify="between" align="center" wrap="wrap" gap={2}>
+                    <Stack direction="vertical" gap={0.5}>
+                      <Text type="large" size="base" weight="medium">{a.title}</Text>
+                      <Text type="supporting" size="sm" color="secondary">{a.summary}</Text>
+                    </Stack>
+                    <Stack direction="horizontal" gap={1}>
+                      {a.contentVersion && <Token label={`v${a.contentVersion}`} size="sm" />}
+                      <Token label={a.status.replace(/_/g, ' ')} size="sm" />
+                    </Stack>
+                  </Stack>
+                  <Text type="code" size="xsm" color="secondary">
+                    Requested by {a.requestedBy} · Entity {a.entityType}:{a.entityId}
+                    {a.externalVerification?.externalUrl ? ` · Published at ${a.externalVerification.externalUrl}` : ''}
+                  </Text>
+                  <Stack direction="horizontal" gap={2} wrap="wrap">
+                    {a.status === 'pending_approval' && (
+                      <>
+                        <Button label="Approve" variant="primary" size="sm" isDisabled={busy} onClick={() => void handleDecide(a.id, 'approved')} />
+                        <Button label="Reject" variant="secondary" size="sm" isDisabled={busy} onClick={() => void handleDecide(a.id, 'rejected')} />
+                      </>
+                    )}
+                    {a.status === 'approved' && a.connectorId && (
+                      <Button
+                        label="Publish via connector"
+                        variant="primary"
+                        size="sm"
+                        isDisabled={busy}
+                        onClick={() => void handleExternalPublish(a.id, a.connectorId)}
+                      />
+                    )}
+                    {a.status === 'executed' && (
+                      <Button
+                        label="External rollback"
+                        variant="secondary"
+                        size="sm"
+                        isDisabled={busy}
+                        onClick={() => void handleExternalRollback(a.id)}
+                      />
+                    )}
+                  </Stack>
+                </Stack>
+              </Card>
+            ))
+          )}
+        </Stack>
+      )}
+
+      {tab === 'lab' && (
+        <Stack direction="vertical" gap={4}>
+          <Card padding={4}>
+            <Stack direction="vertical" gap={3}>
+              <Text type="large" size="base" weight="medium">10-stage pre-approval optimisation loop</Text>
+              <Text type="supporting" size="sm" color="secondary">
+                Diagnoses citation failure stage, selects the highest-UCB strategy from Strategy Memory, runs BM25 + extractability simulation, and verifies factual fidelity before queueing approval.
+              </Text>
+              <Grid columns={2} gap={3}>
+                <TextInput label="Target buyer query" value={loopQuery} onChange={setLoopQuery} />
+                <Selector
+                  label="Target AI surface"
+                  value={loopEngine}
+                  onChange={(v) => { if (typeof v === 'string') setLoopEngine(v); }}
+                  options={data.engines.map((e) => ({ value: e.engine, label: e.displayName }))}
+                />
+              </Grid>
+              <Grid columns={3} gap={3}>
+                <TextArea label="Current baseline copy" value={loopBaseline} onChange={setLoopBaseline} rows={5} />
+                <TextArea label="Proposed candidate copy" value={loopCandidate} onChange={setLoopCandidate} rows={5} />
+                <TextArea label="Verified source evidence" value={loopEvidence} onChange={setLoopEvidence} rows={5} />
+              </Grid>
+              <Button label={busy ? 'Running 10-stage loop…' : 'Run diagnosis, simulation & factual gate'} variant="primary" isDisabled={busy} onClick={() => void handleRunLoop()} />
+            </Stack>
+          </Card>
+
+          {loopTrace && (
+            <Card padding={4}>
+              <Stack direction="vertical" gap={3}>
+                <Stack direction="horizontal" justify="between" align="center" wrap="wrap" gap={2}>
+                  <Text type="large" size="base" weight="medium">Loop trace ({loopTrace.loopId})</Text>
+                  <Stack direction="horizontal" gap={1.5}>
+                    <Token label={`Stage: ${loopTrace.diagnosis.primaryStage}`} size="sm" />
+                    <Token label={`Sim lift: ${Math.round(loopTrace.simulation.predictedRelativeLift * 100)}%`} size="sm" />
+                    <Token label={`Fidelity: ${loopTrace.factualGate.score}/100`} size="sm" />
+                    <Token label={loopTrace.readyForApproval ? 'Ready for approval' : 'Blocked by gate'} size="sm" />
+                  </Stack>
+                </Stack>
+                <Divider />
+                {loopTrace.stages.map((s) => (
+                  <Stack key={s.stage} direction="horizontal" justify="between" align="center" gap={2}>
+                    <Text type="body" size="sm">{s.stage}: {s.summary}</Text>
+                    <OriginToken origin={s.dataOrigin} />
+                  </Stack>
+                ))}
+              </Stack>
+            </Card>
+          )}
+        </Stack>
+      )}
+
+      {tab === 'schedules' && (
+        <Stack direction="vertical" gap={4}>
+          <Card padding={4}>
+            <Stack direction="vertical" gap={3}>
+              <Text type="large" size="base" weight="medium">Recurring automation schedules</Text>
+              <Grid columns={3} gap={3}>
+                <Selector
+                  label="Job type"
+                  value={schedJobType}
+                  onChange={(v) => { if (typeof v === 'string') setSchedJobType(v); }}
+                  options={[
+                    { value: 'site_crawl', label: 'Multi-page site crawl' },
+                    { value: 'site_audit', label: 'Homepage technical audit' },
+                    { value: 'ai_visibility_probe', label: 'AI visibility probe' },
+                  ]}
+                />
+                <Selector
+                  label="Cadence"
+                  value={schedEvery}
+                  onChange={(v) => { if (typeof v === 'string') setSchedEvery(v); }}
+                  options={[
+                    { value: '1440', label: 'Daily (every 24 hours)' },
+                    { value: '10080', label: 'Weekly (every 7 days)' },
+                    { value: '43200', label: 'Monthly (every 30 days)' },
+                  ]}
+                />
+                <Stack justify="end">
+                  <Button label="Add schedule" variant="primary" isDisabled={busy} onClick={() => void handleAddSchedule()} />
+                </Stack>
+              </Grid>
+            </Stack>
+          </Card>
+
+          <Card padding={4}>
+            <Stack direction="vertical" gap={2}>
+              <Text type="large" size="base" weight="medium">Active schedules ({schedules.length})</Text>
+              <Divider />
+              {schedules.length === 0 ? (
+                <Text type="supporting" size="sm" color="secondary">No recurring schedules configured yet.</Text>
+              ) : (
+                schedules.map((s) => (
+                  <Stack key={s.id} direction="horizontal" justify="between" align="center" gap={2}>
+                    <Stack direction="vertical" gap={0}>
+                      <Text type="body" size="sm" weight="semibold">{s.jobType.replace(/_/g, ' ')}</Text>
+                      <Text type="supporting" size="xsm" color="secondary" hasTabularNumbers>
+                        Every {Math.round(s.everyMinutes / 60)}h · Next run {new Date(s.nextRunAt).toLocaleString('en-GB')}
+                      </Text>
+                    </Stack>
+                    <Stack direction="horizontal" gap={1.5}>
+                      <Button
+                        label={s.enabled ? 'Pause' : 'Resume'}
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => void signalApi.toggleSchedule(s.id, !s.enabled).then(loadSchedules)}
+                      />
+                      <Button
+                        label="Delete"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => void signalApi.deleteSchedule(s.id).then(loadSchedules)}
+                      />
+                    </Stack>
+                  </Stack>
+                ))
+              )}
+            </Stack>
+          </Card>
+        </Stack>
+      )}
+
+      {tab === 'memory' && (
+        <Stack direction="vertical" gap={4}>
+          {benchmark && (
+            <Card padding={4}>
+              <Stack direction="vertical" gap={3}>
+                <Stack direction="horizontal" justify="between" align="center" wrap="wrap" gap={2}>
+                  <Stack direction="vertical" gap={0.5}>
+                    <Text type="large" size="base" weight="medium">
+                      Adaptive UCB1 vs fixed-rule benchmark ({benchmark.rounds} rounds)
+                    </Text>
+                    <Text type="supporting" size="sm" color="secondary">
+                      Deterministic comparison of contextual strategy selection against a static playbook across Perplexity, ChatGPT, and Gemini.
+                    </Text>
+                  </Stack>
+                  <Token label={benchmark.adaptiveOutperformedFixed ? 'Adaptive outperforms fixed' : 'Baseline'} size="sm" />
+                </Stack>
+                <Grid columns={4} gap={3}>
+                  <StatMetric label="Adaptive cumulative lift" value={`+${benchmark.adaptiveCumulativeLift.toFixed(2)}`} comparison={`Fixed baseline: +${benchmark.fixedRuleCumulativeLift.toFixed(2)}`} />
+                  <StatMetric label="Adaptive lift per £1" value={benchmark.adaptiveLiftPerPound.toFixed(2)} comparison={`Fixed baseline: ${benchmark.fixedRuleLiftPerPound.toFixed(2)}`} />
+                  <StatMetric label="Adaptive avg cost" value={formatCostPence(benchmark.adaptiveAvgCostCents)} comparison={`Fixed baseline: ${formatCostPence(benchmark.fixedRuleAvgCostCents)}`} />
+                  <StatMetric label="Evaluated strategies" value={String(benchmark.finalStrategyWeights.length)} comparison="Updated via verified outcomes" />
+                </Grid>
+              </Stack>
+            </Card>
+          )}
+
+          <Card padding={4}>
+            <Stack direction="vertical" gap={2}>
+              <Text type="large" size="base" weight="medium">Versioned strategy memory ({data.strategies.length})</Text>
+              <Divider />
+              {data.strategies.map((s) => (
+                <Stack key={s.id} direction="horizontal" justify="between" align="center" wrap="wrap" gap={2}>
+                  <Stack direction="vertical" gap={0}>
+                    <Text type="body" size="sm" weight="semibold">{s.name} (v{s.version})</Text>
+                    <Text type="supporting" size="xsm" color="secondary">{s.limitations || s.description}</Text>
+                  </Stack>
+                  <Stack direction="horizontal" gap={1.5}>
+                    <Token label={`+${Math.round(s.avgLift * 100)}% avg lift`} size="sm" />
+                    <Token label={`${s.successes}W / ${s.failures}L`} size="sm" />
+                    <Token label={formatCostPence(s.avgCostCents)} size="sm" />
+                  </Stack>
+                </Stack>
+              ))}
+            </Stack>
+          </Card>
+
+          {network && (
+            <Card padding={4}>
+              <Stack direction="vertical" gap={1.5}>
+                <Text type="large" size="base" weight="medium">Cross-tenant benchmark network (k ≥ {network.minKThreshold})</Text>
+                <Text type="supporting" size="sm" color="secondary">{network.privacyGuarantee}</Text>
+                <Text type="supporting" size="xsm" color="secondary" hasTabularNumbers>
+                  Opted-in tenants: {network.optedInTenantCount} · Published priors: {network.priors.length}
+                </Text>
+              </Stack>
+            </Card>
+          )}
+        </Stack>
+      )}
+    </Stack>
+  );
+}
+
+// ============================================================================
+// 8. REPORTS SECTION (White-Label HTML/PDF, CSV Exports, Prospect Audits, OVELIO Revenue)
+// ============================================================================
+type RevenueRow = OverviewResponse['revenueEvents'][number];
+
+export function ReportsSection({
+  data,
+  onRefresh,
+}: {
+  data: OverviewResponse;
+  onRefresh: () => Promise<void>;
+}) {
+  const [reports, setReports] = useState<Awaited<ReturnType<typeof signalApi.listReports>>['reports']>([]);
+  const [csvDataset, setCsvDataset] = useState<'keywords' | 'audits' | 'visibility' | 'opportunities' | 'revenue'>('keywords');
+  const [prospectUrl, setProspectUrl] = useState('');
+  const [prospectName, setProspectName] = useState('');
+  const [prospectHtml, setProspectHtml] = useState('');
+  const [ovRef, setOvRef] = useState(`OV-${Math.floor(1000 + Math.random() * 9000)}`);
+  const [ovEventType, setOvEventType] = useState<'referral' | 'enquiry' | 'qualified_lead' | 'conversion'>('conversion');
+  const [ovReferrer, setOvReferrer] = useState('https://perplexity.ai/');
+  const [ovLanding, setOvLanding] = useState(`https://${data.project.primaryDomain}/`);
+  const [ovValueGbp, setOvValueGbp] = useState('450');
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<{ status: 'info' | 'error'; text: string } | null>(null);
+
+  async function loadReports() {
+    try {
+      const res = await signalApi.listReports(data.project.id);
+      setReports(res.reports);
+    } catch {
+      // ignore
+    }
+  }
+
+  useEffect(() => {
+    setOvLanding(`https://${data.project.primaryDomain}/`);
+    void loadReports();
+  }, [data.project.id]);
+
+  function openHtmlPrintPreview(html: string) {
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+
+  function downloadFile(filename: string, content: string, mime: string) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleGenerateHtmlReport() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await signalApi.generateReport(data.project.id, { format: 'html', dataset: 'executive' });
+      setNotice({ status: 'info', text: `Generated white-label report "${res.report.title}". Ready for print-to-PDF or download.` });
+      openHtmlPrintPreview(res.payloadText);
+      await loadReports();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to generate HTML report.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleExportCsv() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await signalApi.generateReport(data.project.id, { format: 'csv', dataset: csvDataset });
+      downloadFile(`${data.project.slug}-${csvDataset}.csv`, res.payloadText, 'text/csv;charset=utf-8');
+      setNotice({ status: 'info', text: `Exported ${csvDataset} dataset as RFC-4180 CSV.` });
+      await loadReports();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to export CSV.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleProspectAudit() {
+    if (!prospectUrl.trim()) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await signalApi.runProspectAudit({
+        url: prospectUrl.trim(),
+        prospectName: prospectName.trim() || undefined,
+        ...(prospectHtml.trim() ? { html: prospectHtml } : {}),
+      });
+      setNotice({
+        status: 'info',
+        text: `Prospect audit complete (${res.audit.readinessScore}/100 readiness, ${res.audit.defects.length} defects). White-label report opened for PDF export.`,
+      });
+      openHtmlPrintPreview(res.html);
+      await loadReports();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Prospect audit failed.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRecordOvelio() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await signalApi.ingestOvelioEvent(data.project.id, {
+        externalRef: ovRef.trim(),
+        eventType: ovEventType,
+        referrer: ovReferrer.trim(),
+        landingUrl: ovLanding.trim(),
+        valuePence: Math.round((Number(ovValueGbp) || 0) * 100),
+      });
+      setNotice({ status: 'info', text: `Recorded OVELIO ${ovEventType} event (${ovRef}).` });
+      setOvRef(`OV-${Math.floor(1000 + Math.random() * 9000)}`);
+      await onRefresh();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to record OVELIO event.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const revColumns: TableColumn<RevenueRow>[] = [
+    { key: 'externalRef', header: 'OVELIO ref', renderCell: (row) => <Text type="body" size="sm">{row.externalRef ?? '—'}</Text> },
+    { key: 'sourceChannel', header: 'Channel', renderCell: (row) => <Text type="body" size="sm">{row.sourceChannel}</Text> },
+    { key: 'eventType', header: 'Event', renderCell: (row) => <Text type="body" size="sm">{row.eventType}</Text> },
+    { key: 'landingUrl', header: 'Landing URL', renderCell: (row) => <Text type="code" size="xsm">{row.landingUrl}</Text> },
+    { key: 'valueCents', header: 'Value', align: 'end', renderCell: (row) => <Text type="body" size="sm" hasTabularNumbers>{formatMoneyGbp(row.valueCents)}</Text> },
+    { key: 'dataOrigin', header: 'Origin', renderCell: (row) => <OriginToken origin={row.dataOrigin} /> },
+  ];
+
+  const roiRatio =
+    data.kpis.monthlySpendCents > 0
+      ? `${(data.kpis.attributedRevenueCents / data.kpis.monthlySpendCents).toFixed(1)}x`
+      : '—';
+
+  return (
+    <Stack direction="vertical" gap={5}>
+      {notice && (
+        <Banner
+          status={notice.status}
+          title={notice.status === 'error' ? 'Reporting notice' : 'Report ready'}
+          description={notice.text}
+        />
+      )}
+
+      <Grid columns={3} gap={4}>
+        <Card padding={4}>
+          <Stack direction="vertical" gap={3}>
+            <Text type="large" size="base" weight="medium">White-label executive report</Text>
+            <Text type="supporting" size="sm" color="secondary">
+              Generates a print-ready HTML/PDF client report using your agency branding, verified KPIs, prioritised opportunities, and grouped technical defects.
+            </Text>
+            <Button label={busy ? 'Building…' : 'Generate & preview PDF report'} variant="primary" isDisabled={busy} onClick={() => void handleGenerateHtmlReport()} />
+          </Stack>
+        </Card>
+
+        <Card padding={4}>
+          <Stack direction="vertical" gap={3}>
+            <Text type="large" size="base" weight="medium">CSV data export</Text>
+            <Selector
+              label="Dataset"
+              value={csvDataset}
+              onChange={(v) => {
+                if (v === 'keywords' || v === 'audits' || v === 'visibility' || v === 'opportunities' || v === 'revenue') {
+                  setCsvDataset(v);
+                }
+              }}
+              options={[
+                { value: 'keywords', label: 'Keywords & rankings' },
+                { value: 'audits', label: 'Page audits & readiness' },
+                { value: 'visibility', label: 'AI visibility observations' },
+                { value: 'opportunities', label: 'Prioritised opportunities' },
+                { value: 'revenue', label: 'OVELIO revenue events' },
+              ]}
+            />
+            <Button label={busy ? 'Exporting…' : 'Download CSV'} variant="secondary" isDisabled={busy} onClick={() => void handleExportCsv()} />
+          </Stack>
+        </Card>
+
+        <Card padding={4}>
+          <Stack direction="vertical" gap={3}>
+            <Text type="large" size="base" weight="medium">Instant prospect audit</Text>
+            <TextInput label="Prospect URL" value={prospectUrl} onChange={setProspectUrl} placeholder="https://prospect-site.co.uk/" />
+            <TextInput label="Prospect business name" value={prospectName} onChange={setProspectName} placeholder="Optional" />
+            <TextArea label="Optional HTML snapshot" value={prospectHtml} onChange={setProspectHtml} rows={2} />
+            <Button label={busy ? 'Auditing…' : 'Generate prospect report'} variant="secondary" isDisabled={busy || !prospectUrl.trim()} onClick={() => void handleProspectAudit()} />
+          </Stack>
+        </Card>
+      </Grid>
+
+      <Card padding={4}>
+        <Stack direction="vertical" gap={3}>
+          <Stack direction="horizontal" justify="between" align="center" wrap="wrap" gap={2}>
+            <Text type="large" size="base" weight="medium">OVELIO revenue attribution & ROI</Text>
+            <Stack direction="horizontal" gap={1.5}>
+              <Token label={`Attributed: ${formatMoneyGbp(data.kpis.attributedRevenueCents)}`} size="sm" />
+              <Token label={`Compute spend: ${formatCostPence(data.kpis.monthlySpendCents)}`} size="sm" />
+              <Token label={`Return ratio: ${roiRatio}`} size="sm" />
+            </Stack>
+          </Stack>
+          <Grid columns={5} gap={2}>
+            <TextInput label="External ref" value={ovRef} onChange={setOvRef} size="sm" />
+            <Selector
+              label="Event"
+              size="sm"
+              value={ovEventType}
+              onChange={(v) => { if (v === 'referral' || v === 'enquiry' || v === 'qualified_lead' || v === 'conversion') setOvEventType(v); }}
+              options={[
+                { value: 'referral', label: 'Referral' },
+                { value: 'enquiry', label: 'Enquiry' },
+                { value: 'qualified_lead', label: 'Qualified lead' },
+                { value: 'conversion', label: 'Conversion' },
+              ]}
+            />
+            <TextInput label="Referrer" value={ovReferrer} onChange={setOvReferrer} size="sm" />
+            <TextInput label="Value (£)" value={ovValueGbp} onChange={setOvValueGbp} size="sm" />
+            <Stack justify="end">
+              <Button label="Record event" variant="primary" size="sm" isDisabled={busy} onClick={() => void handleRecordOvelio()} />
+            </Stack>
+          </Grid>
+          <Table
+            columns={revColumns}
+            data={data.revenueEvents}
+            idKey="id"
+            density="compact"
+            emptyState={<EmptyState title="No revenue events yet" description="Connect signed OVELIO webhooks or log a verified conversion above." />}
+          />
+        </Stack>
+      </Card>
+
+      <Card padding={4}>
+        <Stack direction="vertical" gap={2}>
+          <Text type="large" size="base" weight="medium">Generated report archive ({reports.length})</Text>
+          <Divider />
+          {reports.length === 0 ? (
+            <Text type="supporting" size="sm" color="secondary">Reports generated in this project are archived here for re-download.</Text>
+          ) : (
+            reports.map((r) => (
+              <Stack key={r.id} direction="horizontal" justify="between" align="center" gap={2}>
+                <Stack direction="vertical" gap={0}>
+                  <Text type="body" size="sm" weight="semibold">{r.title}</Text>
+                  <Text type="supporting" size="xsm" color="secondary">
+                    {r.format.toUpperCase()} · {new Date(r.createdAt).toLocaleString('en-GB')}
+                  </Text>
+                </Stack>
+                <Button
+                  label="Download"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => window.open(`/api/reports/${r.id}/download`, '_blank', 'noopener,noreferrer')}
+                />
+              </Stack>
+            ))
+          )}
+        </Stack>
+      </Card>
+    </Stack>
+  );
+}
+
+// ============================================================================
+// 9. SETTINGS SECTION (Integration Centre, Members, API Tokens, Branding, Views, Projects, Backup)
+// ============================================================================
+type SettingsTab = 'integrations' | 'members' | 'tokens' | 'branding' | 'workspace';
+
+export function SettingsSection({
+  projects,
+  activeProjectId,
+  integrations,
+  savedViews,
+  onSelectProject,
+  onNavigate,
+  onRefreshAll,
+  onRefreshIntegrations,
+  onRefreshSavedViews,
+}: {
+  projects: ProjectRecord[];
+  activeProjectId: string;
+  integrations: IntegrationStatusItem[];
+  savedViews: SavedViewRecord[];
+  onSelectProject: (id: string) => void;
+  onNavigate: (section: string) => void;
+  onRefreshAll: () => Promise<void>;
+  onRefreshIntegrations: () => Promise<void>;
+  onRefreshSavedViews: () => Promise<void>;
+}) {
+  const [tab, setTab] = useState<SettingsTab>('integrations');
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<{ status: 'info' | 'error'; text: string } | null>(null);
+
+  // Integration vault form
+  const [selectedProvider, setSelectedProvider] = useState('openai');
+  const [secretValue, setSecretValue] = useState('');
+
+  // Connector form
+  const [connKind, setConnKind] = useState<'wordpress' | 'github_pr' | 'webhook'>('wordpress');
+  const [connName, setConnName] = useState('');
+  const [connTarget, setConnTarget] = useState('');
+
+  // Members state
+  const [members, setMembers] = useState<Awaited<ReturnType<typeof authApi.listMembers>>['members']>([]);
+  const [memberEmail, setMemberEmail] = useState('');
+  const [memberName, setMemberName] = useState('');
+  const [memberRole, setMemberRole] = useState('analyst');
+  const [memberPassword, setMemberPassword] = useState('');
+
+  // API tokens state
+  const [tokens, setTokens] = useState<Awaited<ReturnType<typeof authApi.listTokens>>['tokens']>([]);
+  const [tokenName, setTokenName] = useState('MCP & CI worker');
+  const [tokenRole, setTokenRole] = useState('analyst');
+  const [mintedToken, setMintedToken] = useState<string | null>(null);
+
+  // Branding & tenant state
+  const [tenant, setTenant] = useState<Awaited<ReturnType<typeof signalApi.getTenant>>['tenant'] | null>(null);
+  const [brandName, setBrandName] = useState('SIGNAL Search Intelligence');
+  const [reportFooter, setReportFooter] = useState('Generated by SIGNAL · Evidence-led Search Intelligence');
+
+  // Audit logs
+  const [auditLogs, setAuditLogs] = useState<Awaited<ReturnType<typeof signalApi.listAuditLogs>>['auditLogs']>([]);
+
+  async function loadAdminData() {
+    try {
+      const [tRes, mRes, tokRes] = await Promise.all([
+        signalApi.getTenant(),
+        authApi.listMembers().catch(() => ({ members: [] })),
+        authApi.listTokens().catch(() => ({ tokens: [] })),
+      ]);
+      setTenant(tRes.tenant);
+      if (tRes.tenant.whiteLabelBrand?.brandName) setBrandName(tRes.tenant.whiteLabelBrand.brandName);
+      if (tRes.tenant.whiteLabelBrand?.reportFooter) setReportFooter(tRes.tenant.whiteLabelBrand.reportFooter);
+      setMembers(mRes.members);
+      setTokens(tokRes.tokens);
+      const logs = await signalApi.listAuditLogs().catch(() => ({ auditLogs: [] }));
+      setAuditLogs(logs.auditLogs);
+    } catch {
+      // ignore if viewer lacks admin permissions
+    }
+  }
+
+  useEffect(() => {
+    void loadAdminData();
+  }, []);
+
+  async function handleStoreSecret() {
+    if (!secretValue.trim()) return;
+    setBusy(true);
+    setNotice(null);
+    const meta = integrations.find((i) => i.provider === selectedProvider);
+    try {
+      await signalApi.storeSecret({
+        provider: selectedProvider,
+        keyName: meta?.keyName ?? 'api_key',
+        value: secretValue.trim(),
+      });
+      setSecretValue('');
+      setNotice({ status: 'info', text: `Encrypted and saved ${selectedProvider} credential in the AES-256-GCM vault.` });
+      await onRefreshIntegrations();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to save credential.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateConnector() {
+    if (!activeProjectId || !connName.trim() || !connTarget.trim()) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const config =
+        connKind === 'wordpress'
+          ? { siteUrl: connTarget.trim() }
+          : connKind === 'github_pr'
+            ? { repo: connTarget.trim(), baseBranch: 'main', filePath: 'content/signal-update.md' }
+            : { endpointUrl: connTarget.trim() };
+      await signalApi.createConnector(activeProjectId, { kind: connKind, name: connName.trim(), config });
+      setConnName('');
+      setConnTarget('');
+      setNotice({ status: 'info', text: `Created ${connKind} publishing connector.` });
+      await onRefreshAll();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to create connector.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAddMember() {
+    if (!memberEmail.trim()) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      await authApi.addMember({
+        email: memberEmail.trim(),
+        name: memberName.trim() || memberEmail.trim(),
+        role: memberRole,
+        temporaryPassword: memberPassword.trim() || undefined,
+      });
+      setMemberEmail('');
+      setMemberName('');
+      setMemberPassword('');
+      setNotice({ status: 'info', text: 'Workspace member added.' });
+      await loadAdminData();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to add member.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateToken() {
+    if (!tokenName.trim()) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await authApi.createToken({ name: tokenName.trim(), role: tokenRole, expiresInDays: 90 });
+      setMintedToken(res.token);
+      setNotice({ status: 'info', text: res.notice });
+      await loadAdminData();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to create API token.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveBranding() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await signalApi.updateBranding({ brandName, reportFooter });
+      setNotice({ status: 'info', text: 'Updated white-label branding for all client and prospect reports.' });
+      await loadAdminData();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to save branding.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleExportBackup() {
+    setBusy(true);
+    try {
+      const bundle = await signalApi.exportBackup();
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `signal-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setNotice({ status: 'info', text: 'Downloaded SHA-256 verified tenant backup bundle.' });
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Backup export failed.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const activeProviderMeta = integrations.find((i) => i.provider === selectedProvider);
+
+  return (
+    <Stack direction="vertical" gap={5}>
+      <SegmentedControl value={tab} onChange={(v) => setTab(v as SettingsTab)} label="Settings tabs">
+        <SegmentedControlItem value="integrations" label="Integration centre" />
+        <SegmentedControlItem value="members" label="Members & RBAC" />
+        <SegmentedControlItem value="tokens" label="API tokens" />
+        <SegmentedControlItem value="branding" label="White-label & views" />
+        <SegmentedControlItem value="workspace" label="Projects, backup & audit" />
+      </SegmentedControl>
+
+      {notice && (
+        <Banner
+          status={notice.status}
+          title={notice.status === 'error' ? 'Settings notice' : 'Settings updated'}
+          description={notice.text}
+        />
+      )}
+
+      {tab === 'integrations' && (
+        <Stack direction="vertical" gap={4}>
+          <Grid columns={2} gap={4}>
+            <Card padding={4}>
+              <Stack direction="vertical" gap={3}>
+                <Text type="large" size="base" weight="medium">Encrypted BYOK credential vault (AES-256-GCM)</Text>
+                <Selector
+                  label="Provider"
+                  value={selectedProvider}
+                  onChange={(v) => { if (typeof v === 'string') setSelectedProvider(v); }}
+                  options={integrations.map((i) => ({
+                    value: i.provider,
+                    label: `${i.name} (${i.configured ? 'Configured' : 'Not configured'})`,
+                  }))}
+                />
+                {activeProviderMeta && (
+                  <Text type="supporting" size="xsm" color="secondary">{activeProviderMeta.howTo}</Text>
+                )}
+                <TextInput
+                  label="API key, token, or login:password"
+                  type="password"
+                  value={secretValue}
+                  onChange={setSecretValue}
+                  placeholder="Stored encrypted; never returned in plaintext"
+                />
+                <Button label={busy ? 'Encrypting…' : 'Save credential'} variant="primary" isDisabled={busy || !secretValue.trim()} onClick={() => void handleStoreSecret()} />
+              </Stack>
+            </Card>
+
+            <Card padding={4}>
+              <Stack direction="vertical" gap={3}>
+                <Text type="large" size="base" weight="medium">Publishing connectors (WordPress, GitHub PR, Webhook)</Text>
+                <Selector
+                  label="Connector type"
+                  value={connKind}
+                  onChange={(v) => { if (v === 'wordpress' || v === 'github_pr' || v === 'webhook') setConnKind(v); }}
+                  options={[
+                    { value: 'wordpress', label: 'WordPress REST API (post + live GET verification)' },
+                    { value: 'github_pr', label: 'GitHub Pull Request (branch + commit + PR)' },
+                    { value: 'webhook', label: 'Authenticated HMAC-SHA256 CMS Webhook' },
+                  ]}
+                />
+                <TextInput label="Connector name" value={connName} onChange={setConnName} placeholder="Production WordPress" />
+                <TextInput
+                  label={connKind === 'github_pr' ? 'Repository (owner/repo)' : 'Target HTTPS URL'}
+                  value={connTarget}
+                  onChange={setConnTarget}
+                  placeholder={connKind === 'github_pr' ? 'org/marketing-site' : 'https://example.co.uk'}
+                />
+                <Button label="Add connector to active project" variant="secondary" isDisabled={busy || !connName.trim() || !connTarget.trim()} onClick={() => void handleCreateConnector()} />
+              </Stack>
+            </Card>
+          </Grid>
+
+          <Card padding={4}>
+            <Stack direction="vertical" gap={2}>
+              <Text type="large" size="base" weight="medium">All supported integrations ({integrations.length})</Text>
+              <Divider />
+              <Grid columns={3} gap={2}>
+                {integrations.map((item) => (
+                  <Card key={item.provider} padding={3}>
+                    <Stack direction="vertical" gap={1}>
+                      <Stack direction="horizontal" justify="between" align="center" gap={1}>
+                        <Text type="body" size="sm" weight="semibold">{item.name}</Text>
+                        <Token label={item.configured ? 'Configured' : 'Unset'} size="sm" />
+                      </Stack>
+                      <Text type="supporting" size="xsm" color="secondary">{item.category.replace(/_/g, ' ')}</Text>
+                    </Stack>
+                  </Card>
+                ))}
+              </Grid>
+            </Stack>
+          </Card>
+        </Stack>
+      )}
+
+      {tab === 'members' && (
+        <Grid columns={2} gap={4}>
+          <Card padding={4}>
+            <Stack direction="vertical" gap={3}>
+              <Text type="large" size="base" weight="medium">Invite or add workspace member</Text>
+              <TextInput label="Email address" value={memberEmail} onChange={setMemberEmail} placeholder="analyst@agency.co.uk" />
+              <TextInput label="Full name" value={memberName} onChange={setMemberName} placeholder="Alex Morgan" />
+              <Selector
+                label="Role"
+                value={memberRole}
+                onChange={(v) => { if (typeof v === 'string') setMemberRole(v); }}
+                options={[
+                  { value: 'admin', label: 'Admin (manage projects, secrets, members)' },
+                  { value: 'editor', label: 'Editor (write & approve content)' },
+                  { value: 'analyst', label: 'Analyst (run research, crawls & reports)' },
+                  { value: 'viewer', label: 'Viewer (read-only dashboards & reports)' },
+                ]}
+              />
+              <TextInput
+                label="Temporary password (12+ chars for new accounts)"
+                type="password"
+                value={memberPassword}
+                onChange={setMemberPassword}
+              />
+              <Button label="Add member" variant="primary" isDisabled={busy || !memberEmail.trim()} onClick={() => void handleAddMember()} />
+            </Stack>
+          </Card>
+
+          <Card padding={4}>
+            <Stack direction="vertical" gap={2}>
+              <Text type="large" size="base" weight="medium">Workspace members ({members.length})</Text>
+              <Divider />
+              {members.map((m) => (
+                <Stack key={m.userId} direction="horizontal" justify="between" align="center" gap={2}>
+                  <Stack direction="vertical" gap={0}>
+                    <Text type="body" size="sm" weight="semibold">{m.name}</Text>
+                    <Text type="supporting" size="xsm" color="secondary">{m.email}</Text>
+                  </Stack>
+                  <Stack direction="horizontal" gap={1.5} align="center">
+                    <Token label={m.role} size="sm" />
+                    {m.role !== 'owner' && (
+                      <Button
+                        label="Remove"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => void authApi.removeMember(m.userId).then(loadAdminData)}
+                      />
+                    )}
+                  </Stack>
+                </Stack>
+              ))}
+            </Stack>
+          </Card>
+        </Grid>
+      )}
+
+      {tab === 'tokens' && (
+        <Grid columns={2} gap={4}>
+          <Card padding={4}>
+            <Stack direction="vertical" gap={3}>
+              <Text type="large" size="base" weight="medium">Create tenant-scoped API token</Text>
+              <Text type="supporting" size="sm" color="secondary">
+                Use for the SIGNAL MCP server (`SIGNAL_API_TOKEN`), CI pipelines, or headless workers. Tokens are shown once and stored hashed.
+              </Text>
+              <TextInput label="Token name" value={tokenName} onChange={setTokenName} />
+              <Selector
+                label="Permission role"
+                value={tokenRole}
+                onChange={(v) => { if (typeof v === 'string') setTokenRole(v); }}
+                options={[
+                  { value: 'analyst', label: 'Analyst (read + research)' },
+                  { value: 'editor', label: 'Editor (read + research + content)' },
+                  { value: 'viewer', label: 'Viewer (read-only)' },
+                ]}
+              />
+              <Button label="Mint API token" variant="primary" isDisabled={busy || !tokenName.trim()} onClick={() => void handleCreateToken()} />
+              {mintedToken && (
+                <Card padding={3}>
+                  <Stack direction="vertical" gap={1}>
+                    <Text type="supporting" size="xsm" weight="semibold">Copy now — will not be shown again</Text>
+                    <Text type="code" size="xsm">{mintedToken}</Text>
+                  </Stack>
+                </Card>
+              )}
+            </Stack>
+          </Card>
+
+          <Card padding={4}>
+            <Stack direction="vertical" gap={2}>
+              <Text type="large" size="base" weight="medium">Issued API tokens ({tokens.length})</Text>
+              <Divider />
+              {tokens.length === 0 ? (
+                <Text type="supporting" size="sm" color="secondary">No API tokens created yet.</Text>
+              ) : (
+                tokens.map((t) => (
+                  <Stack key={t.id} direction="horizontal" justify="between" align="center" gap={2}>
+                    <Stack direction="vertical" gap={0}>
+                      <Text type="body" size="sm" weight="semibold">{t.name}</Text>
+                      <Text type="code" size="xsm" color="secondary">{t.prefix}… · {t.role}</Text>
+                    </Stack>
+                    {t.revokedAt ? (
+                      <Token label="Revoked" size="sm" />
+                    ) : (
+                      <Button
+                        label="Revoke"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => void authApi.revokeToken(t.id).then(loadAdminData)}
+                      />
+                    )}
+                  </Stack>
+                ))
+              )}
+            </Stack>
+          </Card>
+        </Grid>
+      )}
+
+      {tab === 'branding' && (
+        <Grid columns={2} gap={4}>
+          <Card padding={4}>
+            <Stack direction="vertical" gap={3}>
+              <Text type="large" size="base" weight="medium">White-label agency branding</Text>
+              {tenant && (
+                <Text type="supporting" size="xsm" color="secondary">
+                  License tier: {tenant.licenseTier} · Key: {tenant.licenseKeyMasked}
+                </Text>
+              )}
+              <TextInput label="Agency or brand header" value={brandName} onChange={setBrandName} />
+              <TextInput label="Report footer disclaimer" value={reportFooter} onChange={setReportFooter} />
+              <Button label="Save branding" variant="primary" isDisabled={busy} onClick={() => void handleSaveBranding()} />
+            </Stack>
+          </Card>
+
+          <Card padding={4}>
+            <Stack direction="vertical" gap={2}>
+              <Text type="large" size="base" weight="medium">Saved views ({savedViews.length})</Text>
+              <Divider />
+              {savedViews.length === 0 ? (
+                <Text type="supporting" size="sm" color="secondary">Save any section and date-range filter from the top bar to pin it here.</Text>
+              ) : (
+                savedViews.map((v) => (
+                  <Stack key={v.id} direction="horizontal" justify="between" align="center" gap={2}>
+                    <Stack direction="vertical" gap={0}>
+                      <Text type="body" size="sm" weight="semibold">{v.name}</Text>
+                      <Text type="supporting" size="xsm" color="secondary">Section: {v.section}</Text>
+                    </Stack>
+                    <Button
+                      label="Delete"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => void signalApi.deleteSavedView(v.id).then(onRefreshSavedViews)}
+                    />
+                  </Stack>
+                ))
+              )}
+            </Stack>
+          </Card>
+        </Grid>
+      )}
+
+      {tab === 'workspace' && (
+        <Stack direction="vertical" gap={4}>
+          <Grid columns={2} gap={4}>
+            <Card padding={4}>
+              <Stack direction="vertical" gap={3}>
+                <Stack direction="horizontal" justify="between" align="center">
+                  <Text type="large" size="base" weight="medium">Client projects ({projects.length})</Text>
+                  <Button label="Add a website" variant="primary" size="sm" onClick={() => onNavigate('onboarding')} />
+                </Stack>
+                <Divider />
+                {projects.map((p) => (
+                  <Stack key={p.id} direction="horizontal" justify="between" align="center" gap={2}>
+                    <Stack direction="vertical" gap={0}>
+                      <Text type="body" size="sm" weight="semibold">{p.name}</Text>
+                      <Text type="code" size="xsm" color="secondary">{p.primaryDomain} · {p.market}</Text>
+                    </Stack>
+                    <Button
+                      label={p.id === activeProjectId ? 'Active' : 'Switch'}
+                      variant={p.id === activeProjectId ? 'secondary' : 'ghost'}
+                      size="sm"
+                      onClick={() => onSelectProject(p.id)}
+                    />
+                  </Stack>
+                ))}
+              </Stack>
+            </Card>
+
+            <Card padding={4}>
+              <Stack direction="vertical" gap={3}>
+                <Text type="large" size="base" weight="medium">Customer-owned data & backup</Text>
+                <Text type="supporting" size="sm" color="secondary">
+                  Export a SHA-256 checksum-verified JSON snapshot of your entire tenant workspace, or self-host via Docker Compose with perpetual licensing.
+                </Text>
+                <Button label={busy ? 'Exporting…' : 'Export verified JSON backup'} variant="secondary" isDisabled={busy} onClick={() => void handleExportBackup()} />
+              </Stack>
+            </Card>
+          </Grid>
+
+          <Card padding={4}>
+            <Stack direction="vertical" gap={2}>
+              <Text type="large" size="base" weight="medium">Security audit trail ({auditLogs.length})</Text>
+              <Divider />
+              {auditLogs.slice(0, 12).map((log) => (
+                <Stack key={log.id} direction="horizontal" justify="between" align="center" gap={2}>
+                  <Text type="code" size="xsm">{log.action} · {log.resourceType}:{log.resourceId}</Text>
+                  <Text type="supporting" size="xsm" color="secondary">{new Date(log.createdAt).toLocaleString('en-GB')}</Text>
+                </Stack>
+              ))}
+            </Stack>
+          </Card>
+        </Stack>
+      )}
+    </Stack>
+  );
+}

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AppShell } from '@astryxdesign/core/AppShell';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -15,106 +15,131 @@ import { TopNav } from '@astryxdesign/core/TopNav';
 import { defaultThemeSlug, themes } from './astryx-themes.js';
 import {
   Activity,
+  Bookmark,
   Bot,
-  Briefcase,
-  Building2,
   Compass,
+  FileBarChart2,
   FileEdit,
-  FlaskConical,
   Globe,
-  Link2,
+  Lightbulb,
   Moon,
+  Plus,
   Radar,
   Search,
-  ShieldCheck,
-  ShoppingBag,
+  Settings,
   Sun,
-  TrendingUp,
 } from 'lucide-react';
-import { setActiveTenant, signalApi, type OverviewResponse, type ProjectRecord } from './api.js';
+import {
+  setActiveTenant,
+  signalApi,
+  type IntegrationStatusItem,
+  type OverviewResponse,
+  type ProjectRecord,
+  type SavedViewRecord,
+} from './api.js';
 import type { SessionContextValue } from './AuthGate.js';
 import { OnboardingView } from './views/OnboardingView.js';
-import {
-  AiVisibilityView,
-  CommandCentreView,
-  CompetitorAndCitationView,
-  SeoIntelligenceView,
-  WebsiteIntelligenceView,
-} from './views/PrimaryViews.js';
-import {
-  AgencyWorkspaceView,
-  AiWorkforceView,
-  BrandAndCommerceView,
-  ContentStudioView,
-  ExperimentationLabView,
-  RevenueIntelligenceView,
-} from './views/ExecutionViews.js';
+import { OverviewSection, ResearchSection, type DateRangeKey } from './views/OverviewAndResearchViews.js';
+import { VisibilitySection, WebsiteSection } from './views/VisibilityAndWebsiteViews.js';
+import { ContentSection, OpportunitiesSection } from './views/OpportunitiesAndContentViews.js';
+import { AutomationSection, ReportsSection, SettingsSection } from './views/AutomationReportsSettingsViews.js';
 
-type ModuleId =
-  | 'command'
-  | 'seo'
-  | 'ai_visibility'
-  | 'competitors'
-  | 'citations'
+type SectionId =
+  | 'overview'
+  | 'research'
+  | 'visibility'
   | 'website'
+  | 'opportunities'
   | 'content'
-  | 'experiments'
-  | 'workforce'
-  | 'brand'
-  | 'commerce'
-  | 'revenue'
-  | 'agency'
+  | 'automation'
+  | 'reports'
+  | 'settings'
   | 'onboarding';
 
-const MODULE_META: Record<ModuleId, { title: string; subtitle: string }> = {
-  command: { title: 'Command centre', subtitle: 'Performance, opportunities, approvals, and spend at a glance' },
-  seo: { title: 'SEO intelligence', subtitle: 'Keyword demand, intent segmentation, rankings, and topical clusters' },
-  ai_visibility: { title: 'AI visibility', subtitle: 'Grounded mentions, citations, recommendations, and Wilson confidence intervals' },
-  competitors: { title: 'Competitor intelligence', subtitle: 'Share of voice, displacement pressure, and rival domain coverage' },
-  citations: { title: 'Citation intelligence', subtitle: 'Source graph, publisher authority, and observable citation gaps' },
-  website: { title: 'Website intelligence', subtitle: 'Deterministic technical auditing, Schema.org validation, and verified crawler logs' },
-  content: { title: 'Content studio', subtitle: 'Evidence-led briefs, version diffs, and deterministic factual fidelity gates' },
-  experiments: { title: 'Experimentation lab', subtitle: '10-stage adaptive loop, BM25 retrieval simulation, holdouts, and rollback' },
-  workforce: { title: 'AI workforce', subtitle: 'Specialist agents, human approval gates, Strategy Memory, and benchmarking' },
-  brand: { title: 'Brand intelligence', subtitle: 'Entity aliases, sentiment polarity, and recommendation ranking' },
-  commerce: { title: 'Agent commerce', subtitle: 'Offer schema, machine-readable pricing, quotation flows, and WebMCP/UCP hooks' },
-  revenue: { title: 'Revenue intelligence', subtitle: 'OVELIO CRM attribution across AI search and organic channels' },
-  onboarding: { title: 'Add a website', subtitle: 'Evidence-backed discovery, confirmed by you' },
-  agency: { title: 'Agency workspace', subtitle: 'Client onboarding, encrypted BYOK vault, perpetual licensing, and backups' },
+const SECTION_META: Record<SectionId, { title: string; subtitle: string }> = {
+  overview: { title: 'Overview', subtitle: 'AI visibility, technical health, next priorities, and revenue attribution' },
+  research: { title: 'Research', subtitle: 'Domain explorer, keyword demand, SERP ranks, backlinks, content gaps, and first-party imports' },
+  visibility: { title: 'Visibility', subtitle: 'Multi-engine AI mentions, citations, prompt portfolios, competitors, and raw evidence' },
+  website: { title: 'Website', subtitle: 'Multi-page crawling, grouped technical issues, Lighthouse, AI crawler logs, and agent commerce' },
+  opportunities: { title: 'Opportunities', subtitle: 'Evidence-backed actions with commercial value, proposed solutions, and measurable criteria' },
+  content: { title: 'Content', subtitle: 'Visual editor, evidence-led briefs, factual fidelity gate, diffs, and connector publishing' },
+  automation: { title: 'Automation', subtitle: 'Central assistant, six specialists, approval gates, schedules, experimentation, and strategy memory' },
+  reports: { title: 'Reports', subtitle: 'White-label HTML/PDF executive reports, CSV exports, prospect audits, and OVELIO attribution' },
+  settings: { title: 'Settings', subtitle: 'Integration centre, members & RBAC, API tokens, branding, saved views, and backups' },
+  onboarding: { title: 'Add a website', subtitle: 'URL-first evidence-backed site discovery, confirmed by you' },
 };
 
 const ICON_PROPS = { size: 16, strokeWidth: 1.5 };
+const PROJECT_STORAGE_KEY = 'signal.activeProjectId';
 
 export function App({ session, activeMembership, signOut }: SessionContextValue) {
   const [mode, setMode] = useState<'light' | 'dark'>('light');
-  const [activeModule, setActiveModule] = useState<ModuleId>('command');
+  const [activeSection, setActiveSection] = useState<SectionId>('overview');
+  const [dateRange, setDateRange] = useState<DateRangeKey>('30d');
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
-  const [activeProjectId, setActiveProjectId] = useState<string>('');
+  const [activeProjectId, setActiveProjectId] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(PROJECT_STORAGE_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  });
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [integrations, setIntegrations] = useState<IntegrationStatusItem[]>([]);
+  const [savedViews, setSavedViews] = useState<SavedViewRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [globalQuery, setGlobalQuery] = useState('');
   const [activeTenantId, setActiveTenantId] = useState<string>(activeMembership?.tenantId ?? '');
+
+  // Cross-section handoffs (Opportunity -> Content Editor or Automation Lab)
+  const [contentPrefill, setContentPrefill] = useState<{ title: string; targetUrl: string; targetQuery: string; briefNote?: string } | null>(null);
+  const [labPrefill, setLabPrefill] = useState<{ query: string; baselineText?: string } | null>(null);
+
+  const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const currentMembership = session.memberships.find((m) => m.tenantId === activeTenantId) ?? activeMembership;
+
+  function persistProjectSelection(projectId: string) {
+    setActiveProjectId(projectId);
+    try {
+      if (projectId) window.localStorage.setItem(PROJECT_STORAGE_KEY, projectId);
+      else window.localStorage.removeItem(PROJECT_STORAGE_KEY);
+    } catch {
+      // storage unavailable
+    }
+  }
 
   function handleSelectTenant(tenantId: string) {
     setActiveTenant(tenantId);
     setActiveTenantId(tenantId);
     setOverview(null);
     setProjects([]);
-    setActiveProjectId('');
+    persistProjectSelection('');
     void loadAll();
+  }
+
+  async function loadAuxiliary() {
+    const [intRes, svRes] = await Promise.all([
+      signalApi.getIntegrationsStatus().catch(() => ({ integrations: [] })),
+      signalApi.listSavedViews().catch(() => ({ savedViews: [] })),
+    ]);
+    setIntegrations(intRes.integrations);
+    setSavedViews(svRes.savedViews);
   }
 
   async function loadAll(targetProjectId?: string) {
     setLoading(true);
     setError(null);
     try {
-      const list = await signalApi.listProjects();
+      const [list] = await Promise.all([signalApi.listProjects(), loadAuxiliary()]);
       setProjects(list.projects);
-      const chosen = targetProjectId ?? (list.projects.some((p) => p.id === activeProjectId) ? activeProjectId : list.projects[0]?.id);
+      const preferred = targetProjectId ?? activeProjectId;
+      const chosen =
+        preferred && list.projects.some((p) => p.id === preferred)
+          ? preferred
+          : list.projects[0]?.id;
       if (chosen) {
-        setActiveProjectId(chosen);
+        persistProjectSelection(chosen);
         const ov = await signalApi.getOverview(chosen);
         setOverview(ov);
       } else {
@@ -131,8 +156,21 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
     void loadAll();
   }, []);
 
+  // Keyboard shortcut: Cmd+K / Ctrl+K focuses universal search/jump
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        const input = searchContainerRef.current?.querySelector('input');
+        input?.focus();
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   async function handleSelectProject(projectId: string) {
-    setActiveProjectId(projectId);
+    persistProjectSelection(projectId);
     setLoading(true);
     try {
       const ov = await signalApi.getOverview(projectId);
@@ -144,16 +182,52 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
     }
   }
 
-  // Global quick navigation filter (⌘K / search input)
+  async function handlePinCurrentView() {
+    const name = `${SECTION_META[activeSection].title} (${dateRange})`;
+    try {
+      await signalApi.createSavedView({
+        projectId: activeProjectId || undefined,
+        section: activeSection,
+        name,
+        filters: { dateRange },
+      });
+      await loadAuxiliary();
+    } catch {
+      // ignore
+    }
+  }
+
+  // Universal search: matches sections, tracked keywords, opportunities, and pages
   const quickMatches = useMemo(() => {
     const q = globalQuery.trim().toLowerCase();
     if (!q) return [];
-    return (Object.entries(MODULE_META) as Array<[ModuleId, { title: string; subtitle: string }]>).filter(
-      ([, m]) => m.title.toLowerCase().includes(q) || m.subtitle.toLowerCase().includes(q),
-    );
-  }, [globalQuery]);
+    const results: Array<{ key: string; label: string; section: SectionId; meta: string }> = [];
+    for (const [id, m] of Object.entries(SECTION_META) as Array<[SectionId, { title: string; subtitle: string }]>) {
+      if (m.title.toLowerCase().includes(q) || m.subtitle.toLowerCase().includes(q)) {
+        results.push({ key: `sec_${id}`, label: m.title, section: id, meta: 'Section' });
+      }
+    }
+    if (overview) {
+      for (const kw of overview.keywords) {
+        if (kw.term.toLowerCase().includes(q)) {
+          results.push({ key: `kw_${kw.id}`, label: kw.term, section: 'research', meta: 'Keyword' });
+        }
+      }
+      for (const opp of overview.opportunities) {
+        if (opp.title.toLowerCase().includes(q)) {
+          results.push({ key: `opp_${opp.id}`, label: opp.title, section: 'opportunities', meta: 'Opportunity' });
+        }
+      }
+      for (const p of overview.prompts ?? []) {
+        if (p.text.toLowerCase().includes(q)) {
+          results.push({ key: `prm_${p.id}`, label: p.text, section: 'visibility', meta: 'Prompt' });
+        }
+      }
+    }
+    return results.slice(0, 6);
+  }, [globalQuery, overview]);
 
-  const meta = MODULE_META[activeModule];
+  const meta = SECTION_META[activeSection];
 
   const sideNav = (
     <SideNav
@@ -165,7 +239,13 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
               SIGNAL
             </Text>
           </Stack>
-          <Token label="v1.0" size="sm" />
+          <Button
+            label="Add"
+            variant="ghost"
+            size="sm"
+            icon={<Plus {...ICON_PROPS} />}
+            onClick={() => setActiveSection('onboarding')}
+          />
         </Stack>
       }
       topContent={
@@ -190,25 +270,27 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
               options={projects.map((p) => ({ value: p.id, label: p.name }))}
             />
           )}
-          <TextInput
-            label="Quick jump"
-            isLabelHidden
-            size="sm"
-            value={globalQuery}
-            onChange={setGlobalQuery}
-            placeholder="Jump to module..."
-          />
+          <Stack ref={searchContainerRef}>
+            <TextInput
+              label="Universal search"
+              isLabelHidden
+              size="sm"
+              value={globalQuery}
+              onChange={setGlobalQuery}
+              placeholder="Search or jump (⌘K)…"
+            />
+          </Stack>
           {quickMatches.length > 0 && (
             <Card padding={1.5}>
               <Stack direction="vertical" gap={0.5}>
-                {quickMatches.slice(0, 5).map(([id, m]) => (
+                {quickMatches.map((m) => (
                   <Button
-                    key={id}
-                    label={m.title}
+                    key={m.key}
+                    label={`${m.label.slice(0, 26)} · ${m.meta}`}
                     variant="ghost"
                     size="sm"
                     onClick={() => {
-                      setActiveModule(id);
+                      setActiveSection(m.section);
                       setGlobalQuery('');
                     }}
                   />
@@ -229,45 +311,64 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
             </Text>
           </Stack>
           <Stack direction="horizontal" justify="between" align="center">
-          <Button label="Sign out" variant="ghost" size="sm" onClick={() => void signOut()} />
-          <Button
-            label={mode === 'light' ? 'Dark' : 'Light'}
-            variant="ghost"
-            size="sm"
-            icon={mode === 'light' ? <Moon {...ICON_PROPS} /> : <Sun {...ICON_PROPS} />}
-            onClick={() => setMode((m) => (m === 'light' ? 'dark' : 'light'))}
-          />
+            <Button label="Sign out" variant="ghost" size="sm" onClick={() => void signOut()} />
+            <Button
+              label={mode === 'light' ? 'Dark' : 'Light'}
+              variant="ghost"
+              size="sm"
+              icon={mode === 'light' ? <Moon {...ICON_PROPS} /> : <Sun {...ICON_PROPS} />}
+              onClick={() => setMode((m) => (m === 'light' ? 'dark' : 'light'))}
+            />
           </Stack>
         </Stack>
       }
     >
       <SideNavSection title="Intelligence">
-        <SideNavItem label="Command centre" icon={<Activity {...ICON_PROPS} />} isSelected={activeModule === 'command'} onClick={() => setActiveModule('command')} />
-        <SideNavItem label="SEO intelligence" icon={<Search {...ICON_PROPS} />} isSelected={activeModule === 'seo'} onClick={() => setActiveModule('seo')} />
-        <SideNavItem label="AI visibility" icon={<Compass {...ICON_PROPS} />} isSelected={activeModule === 'ai_visibility'} onClick={() => setActiveModule('ai_visibility')} />
-        <SideNavItem label="Competitors" icon={<TrendingUp {...ICON_PROPS} />} isSelected={activeModule === 'competitors'} onClick={() => setActiveModule('competitors')} />
-        <SideNavItem label="Citations" icon={<Link2 {...ICON_PROPS} />} isSelected={activeModule === 'citations'} onClick={() => setActiveModule('citations')} />
-        <SideNavItem label="Website intelligence" icon={<Globe {...ICON_PROPS} />} isSelected={activeModule === 'website'} onClick={() => setActiveModule('website')} />
+        <SideNavItem label="Overview" icon={<Activity {...ICON_PROPS} />} isSelected={activeSection === 'overview'} onClick={() => setActiveSection('overview')} />
+        <SideNavItem label="Research" icon={<Search {...ICON_PROPS} />} isSelected={activeSection === 'research'} onClick={() => setActiveSection('research')} />
+        <SideNavItem label="Visibility" icon={<Compass {...ICON_PROPS} />} isSelected={activeSection === 'visibility'} onClick={() => setActiveSection('visibility')} />
+        <SideNavItem label="Website" icon={<Globe {...ICON_PROPS} />} isSelected={activeSection === 'website'} onClick={() => setActiveSection('website')} />
       </SideNavSection>
 
-      <SideNavSection title="Execution and learning">
-        <SideNavItem label="Content studio" icon={<FileEdit {...ICON_PROPS} />} isSelected={activeModule === 'content'} onClick={() => setActiveModule('content')} />
-        <SideNavItem label="Experimentation lab" icon={<FlaskConical {...ICON_PROPS} />} isSelected={activeModule === 'experiments'} onClick={() => setActiveModule('experiments')} />
+      <SideNavSection title="Execution">
         <SideNavItem
-          label="AI workforce"
+          label="Opportunities"
+          icon={<Lightbulb {...ICON_PROPS} />}
+          isSelected={activeSection === 'opportunities'}
+          endContent={overview && overview.kpis.openOpportunities > 0 ? <Token label={String(overview.kpis.openOpportunities)} size="sm" /> : undefined}
+          onClick={() => setActiveSection('opportunities')}
+        />
+        <SideNavItem label="Content" icon={<FileEdit {...ICON_PROPS} />} isSelected={activeSection === 'content'} onClick={() => setActiveSection('content')} />
+        <SideNavItem
+          label="Automation"
           icon={<Bot {...ICON_PROPS} />}
-          isSelected={activeModule === 'workforce'}
+          isSelected={activeSection === 'automation'}
           endContent={overview && overview.kpis.pendingApprovals > 0 ? <Token label={String(overview.kpis.pendingApprovals)} size="sm" /> : undefined}
-          onClick={() => setActiveModule('workforce')}
+          onClick={() => setActiveSection('automation')}
         />
       </SideNavSection>
 
       <SideNavSection title="Commercial">
-        <SideNavItem label="Brand intelligence" icon={<ShieldCheck {...ICON_PROPS} />} isSelected={activeModule === 'brand'} onClick={() => setActiveModule('brand')} />
-        <SideNavItem label="Agent commerce" icon={<ShoppingBag {...ICON_PROPS} />} isSelected={activeModule === 'commerce'} onClick={() => setActiveModule('commerce')} />
-        <SideNavItem label="Revenue intelligence" icon={<Briefcase {...ICON_PROPS} />} isSelected={activeModule === 'revenue'} onClick={() => setActiveModule('revenue')} />
-        <SideNavItem label="Agency workspace" icon={<Building2 {...ICON_PROPS} />} isSelected={activeModule === 'agency'} onClick={() => setActiveModule('agency')} />
+        <SideNavItem label="Reports" icon={<FileBarChart2 {...ICON_PROPS} />} isSelected={activeSection === 'reports'} onClick={() => setActiveSection('reports')} />
+        <SideNavItem label="Settings" icon={<Settings {...ICON_PROPS} />} isSelected={activeSection === 'settings'} onClick={() => setActiveSection('settings')} />
       </SideNavSection>
+
+      {savedViews.length > 0 && (
+        <SideNavSection title="Saved views">
+          {savedViews.slice(0, 4).map((v) => (
+            <SideNavItem
+              key={v.id}
+              label={v.name}
+              icon={<Bookmark {...ICON_PROPS} />}
+              isSelected={false}
+              onClick={() => {
+                if (v.section in SECTION_META) setActiveSection(v.section as SectionId);
+                if (typeof v.filters?.dateRange === 'string') setDateRange(v.filters.dateRange as DateRangeKey);
+              }}
+            />
+          ))}
+        </SideNavSection>
+      )}
     </SideNav>
   );
 
@@ -284,10 +385,22 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
         </Stack>
       }
       endContent={
-        <Stack direction="horizontal" gap={2} align="center">
-          {overview && (
-            <Token label={overview.project.primaryDomain} size="sm" />
-          )}
+        <Stack direction="horizontal" gap={2} align="center" wrap="wrap">
+          {overview && <Token label={overview.project.primaryDomain} size="sm" />}
+          <Selector
+            label="Date range"
+            isLabelHidden
+            size="sm"
+            value={dateRange}
+            onChange={(v) => { if (typeof v === 'string') setDateRange(v as DateRangeKey); }}
+            options={[
+              { value: '7d', label: 'Last 7 days' },
+              { value: '30d', label: 'Last 30 days' },
+              { value: '90d', label: 'Last 90 days' },
+              { value: 'all', label: 'All time' },
+            ]}
+          />
+          <Button label="Save view" variant="ghost" size="sm" icon={<Bookmark {...ICON_PROPS} />} onClick={() => void handlePinCurrentView()} />
           <Button label="Refresh" variant="secondary" size="sm" onClick={() => void loadAll(activeProjectId)} />
         </Stack>
       }
@@ -303,77 +416,110 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
           {loading && !overview ? (
             <Card padding={6}>
               <Text type="body" size="sm" color="secondary">
-                Loading SIGNAL workspace telemetry...
+                Loading SIGNAL workspace telemetry…
               </Text>
             </Card>
-          ) : activeModule === 'onboarding' ? (
+          ) : activeSection === 'onboarding' ? (
             <OnboardingView
-              onCancel={projects.length ? () => setActiveModule('command') : undefined}
+              onCancel={projects.length ? () => setActiveSection('overview') : undefined}
               onCreated={(id) => {
-                setActiveModule('command');
+                setActiveSection('overview');
                 void loadAll(id);
               }}
             />
-          ) : !overview && activeModule === 'agency' ? (
-                <AgencyWorkspaceView
-                  projects={projects}
-                  activeProjectId={activeProjectId}
-                  onSelectProject={(id) => void handleSelectProject(id)}
-                  onProjectCreated={(id) => loadAll(id)}
-                />
+          ) : activeSection === 'settings' ? (
+            <SettingsSection
+              projects={projects}
+              activeProjectId={activeProjectId}
+              integrations={integrations}
+              savedViews={savedViews}
+              onSelectProject={(id) => void handleSelectProject(id)}
+              onNavigate={(s) => setActiveSection(s as SectionId)}
+              onRefreshAll={() => loadAll(activeProjectId)}
+              onRefreshIntegrations={loadAuxiliary}
+              onRefreshSavedViews={loadAuxiliary}
+            />
           ) : !overview ? (
             error ? null : (
               <EmptyState
                 title="No projects yet"
                 description="Enter a website address. SIGNAL reads the site, shows what it found, and starts auditing once you confirm."
-                actions={<Button label="Add a website" variant="primary" onClick={() => setActiveModule('onboarding')} />}
+                actions={<Button label="Add a website" variant="primary" onClick={() => setActiveSection('onboarding')} />}
               />
             )
           ) : (
             <>
-              {activeModule === 'command' && (
-                <CommandCentreView data={overview} onNavigate={(m) => setActiveModule(m as ModuleId)} />
-              )}
-              {activeModule === 'seo' && (
-                <SeoIntelligenceView data={overview} onRefresh={() => loadAll(activeProjectId)} />
-              )}
-              {activeModule === 'ai_visibility' && (
-                <AiVisibilityView data={overview} onRefresh={() => loadAll(activeProjectId)} />
-              )}
-              {activeModule === 'competitors' && (
-                <CompetitorAndCitationView data={overview} mode="competitors" />
-              )}
-              {activeModule === 'citations' && (
-                <CompetitorAndCitationView data={overview} mode="citations" />
-              )}
-              {activeModule === 'website' && (
-                <WebsiteIntelligenceView data={overview} onRefresh={() => loadAll(activeProjectId)} />
-              )}
-              {activeModule === 'content' && (
-                <ContentStudioView data={overview} onRefresh={() => loadAll(activeProjectId)} />
-              )}
-              {activeModule === 'experiments' && (
-                <ExperimentationLabView data={overview} onRefresh={() => loadAll(activeProjectId)} />
-              )}
-              {activeModule === 'workforce' && (
-                <AiWorkforceView data={overview} onRefresh={() => loadAll(activeProjectId)} />
-              )}
-              {activeModule === 'brand' && (
-                <BrandAndCommerceView data={overview} mode="brand" />
-              )}
-              {activeModule === 'commerce' && (
-                <BrandAndCommerceView data={overview} mode="commerce" />
-              )}
-              {activeModule === 'revenue' && (
-                <RevenueIntelligenceView data={overview} onRefresh={() => loadAll(activeProjectId)} />
-              )}
-              {activeModule === 'agency' && (
-                <AgencyWorkspaceView
-                  projects={projects}
-                  activeProjectId={activeProjectId}
-                  onSelectProject={(id) => void handleSelectProject(id)}
-                  onProjectCreated={(id) => loadAll(id)}
+              {activeSection === 'overview' && (
+                <OverviewSection
+                  data={overview}
+                  dateRange={dateRange}
+                  onNavigate={(s) => setActiveSection(s as SectionId)}
+                  onDraftOpportunity={(opp) => {
+                    setContentPrefill({
+                      title: opp.title,
+                      targetUrl: opp.targetUrl ?? `https://${overview.project.primaryDomain}/`,
+                      targetQuery: opp.targetQuery ?? opp.title,
+                      briefNote: opp.proposedSolution ?? opp.summary,
+                    });
+                    setActiveSection('content');
+                  }}
+                  onRefresh={() => loadAll(activeProjectId)}
                 />
+              )}
+              {activeSection === 'research' && (
+                <ResearchSection
+                  data={overview}
+                  onRefresh={() => loadAll(activeProjectId)}
+                  onNavigate={(s) => setActiveSection(s as SectionId)}
+                />
+              )}
+              {activeSection === 'visibility' && (
+                <VisibilitySection
+                  data={overview}
+                  integrations={integrations}
+                  onRefresh={() => loadAll(activeProjectId)}
+                  onNavigate={(s) => setActiveSection(s as SectionId)}
+                />
+              )}
+              {activeSection === 'website' && (
+                <WebsiteSection data={overview} onRefresh={() => loadAll(activeProjectId)} />
+              )}
+              {activeSection === 'opportunities' && (
+                <OpportunitiesSection
+                  data={overview}
+                  onRefresh={() => loadAll(activeProjectId)}
+                  onDraftInContent={(opp) => {
+                    setContentPrefill({
+                      title: opp.title,
+                      targetUrl: opp.targetUrl ?? `https://${overview.project.primaryDomain}/`,
+                      targetQuery: opp.targetQuery ?? opp.title,
+                      briefNote: opp.proposedSolution ?? opp.summary,
+                    });
+                    setActiveSection('content');
+                  }}
+                  onTestInAutomation={(opp) => {
+                    setLabPrefill({ query: opp.targetQuery ?? opp.title });
+                    setActiveSection('automation');
+                  }}
+                />
+              )}
+              {activeSection === 'content' && (
+                <ContentSection
+                  data={overview}
+                  prefill={contentPrefill}
+                  onRefresh={() => loadAll(activeProjectId)}
+                  onNavigate={(s) => setActiveSection(s as SectionId)}
+                />
+              )}
+              {activeSection === 'automation' && (
+                <AutomationSection
+                  data={overview}
+                  labPrefill={labPrefill}
+                  onRefresh={() => loadAll(activeProjectId)}
+                />
+              )}
+              {activeSection === 'reports' && (
+                <ReportsSection data={overview} onRefresh={() => loadAll(activeProjectId)} />
               )}
             </>
           )}

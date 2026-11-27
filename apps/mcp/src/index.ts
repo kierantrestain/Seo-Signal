@@ -1,16 +1,16 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { createDatabase, eq, projects, resolveApiToken } from '@signal/db';
+import { and, crawlRuns, createDatabase, desc, eq, opportunities, projects, resolveApiToken } from '@signal/db';
 import { hasPermission } from '@signal/contracts';
 import { analyzeServerLogs, auditHtmlDocument } from '@signal/search-infra';
 import { detectBrandInText, extractCitations } from '@signal/ai-visibility';
-import { evaluateFactualFidelity, simulateContentIntervention } from '@signal/intelligence';
+import { evaluateFactualFidelity, runAdaptiveVsFixedBenchmark, simulateContentIntervention } from '@signal/intelligence';
 
 /**
  * SIGNAL Model Context Protocol (MCP) Server.
  * Exposes SIGNAL's deterministic auditing, brand/citation analysis, retrieval simulation,
- * factual fidelity gate, and project evidence store to compatible AI agents.
+ * factual fidelity gate, adaptive benchmark, and project evidence store to compatible AI agents.
  */
 async function main() {
   const dbHandle = await createDatabase({
@@ -25,7 +25,7 @@ async function main() {
   if (!ctx) throw new Error('SIGNAL_API_TOKEN is invalid, expired or revoked');
 
   const server = new Server(
-    { name: 'signal-search-intelligence', version: '1.0.0' },
+    { name: 'signal-search-intelligence', version: '1.1.0' },
     { capabilities: { tools: {} } },
   );
 
@@ -37,8 +37,26 @@ async function main() {
         inputSchema: { type: 'object', properties: {} },
       },
       {
+        name: 'signal_list_opportunities',
+        description: 'List prioritised search & AI visibility opportunities for a tenant-scoped project.',
+        inputSchema: {
+          type: 'object',
+          required: ['projectId'],
+          properties: { projectId: { type: 'string' } },
+        },
+      },
+      {
+        name: 'signal_get_crawl_summary',
+        description: 'Fetch recent multi-page crawl summaries, grouped issues, and robots AI crawler policies for a tenant-scoped project.',
+        inputSchema: {
+          type: 'object',
+          required: ['projectId'],
+          properties: { projectId: { type: 'string' } },
+        },
+      },
+      {
         name: 'signal_audit_html',
-        description: 'Run SIGNAL deterministic 18-rule technical SEO & content-readiness audit on an HTML document.',
+        description: 'Run SIGNAL deterministic technical SEO & content-readiness audit on an HTML document.',
         inputSchema: {
           type: 'object',
           required: ['url', 'html'],
@@ -88,6 +106,14 @@ async function main() {
           properties: { rawLogs: { type: 'string' } },
         },
       },
+      {
+        name: 'signal_run_adaptive_benchmark',
+        description: 'Run the deterministic adaptive contextual-bandit vs fixed-rule strategy benchmark.',
+        inputSchema: {
+          type: 'object',
+          properties: { rounds: { type: 'number', default: 48 } },
+        },
+      },
     ],
   }));
 
@@ -98,6 +124,27 @@ async function main() {
     if (name === 'signal_list_projects') {
       if (!hasPermission(ctx.role, 'workspace:read')) throw new Error('FORBIDDEN');
       const rows = await dbHandle.db.select().from(projects).where(eq(projects.tenantId, ctx.tenantId));
+      return { content: [{ type: 'text', text: JSON.stringify(rows, null, 2) }] };
+    }
+
+    if (name === 'signal_list_opportunities') {
+      if (!hasPermission(ctx.role, 'workspace:read')) throw new Error('FORBIDDEN');
+      const rows = await dbHandle.db
+        .select()
+        .from(opportunities)
+        .where(and(eq(opportunities.tenantId, ctx.tenantId), eq(opportunities.projectId, String(a.projectId))))
+        .orderBy(desc(opportunities.priorityScore));
+      return { content: [{ type: 'text', text: JSON.stringify(rows, null, 2) }] };
+    }
+
+    if (name === 'signal_get_crawl_summary') {
+      if (!hasPermission(ctx.role, 'workspace:read')) throw new Error('FORBIDDEN');
+      const rows = await dbHandle.db
+        .select()
+        .from(crawlRuns)
+        .where(and(eq(crawlRuns.tenantId, ctx.tenantId), eq(crawlRuns.projectId, String(a.projectId))))
+        .orderBy(desc(crawlRuns.startedAt))
+        .limit(5);
       return { content: [{ type: 'text', text: JSON.stringify(rows, null, 2) }] };
     }
 
@@ -151,6 +198,11 @@ async function main() {
     if (name === 'signal_analyze_crawler_logs') {
       const summary = analyzeServerLogs(String(a.rawLogs));
       return { content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }] };
+    }
+
+    if (name === 'signal_run_adaptive_benchmark') {
+      const report = runAdaptiveVsFixedBenchmark(Math.min(200, Math.max(12, Number(a.rounds ?? 48))));
+      return { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] };
     }
 
     throw new Error(`Unknown SIGNAL MCP tool: ${name}`);

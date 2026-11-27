@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   and,
+  crawlRuns,
   decryptSecret,
   encryptedSecrets,
   eq,
@@ -13,7 +14,7 @@ import {
 import { estimateOperationCostCents, type EngineId, type PageAuditResult, type VisibilityObservation } from '@signal/contracts';
 import { DurableJobQueue, type JobRow } from '@signal/jobs';
 import { ENGINE_CAPABILITIES, executeVisibilityProbe, ProviderUnavailableError } from '@signal/ai-visibility';
-import { crawlLiveUrl } from '@signal/search-infra';
+import { crawlLiveUrl, runMultiPageSiteCrawl } from '@signal/search-infra';
 
 export const PROVIDER_KEY_NAMES = ['openai', 'anthropic', 'google', 'perplexity', 'xai', 'dataforseo'] as const;
 export type ProviderKeyName = (typeof PROVIDER_KEY_NAMES)[number];
@@ -79,7 +80,13 @@ export async function persistObservation(db: SignalDb, tenantId: string, project
   return saved!;
 }
 
-export async function persistAudit(db: SignalDb, tenantId: string, projectId: string, result: PageAuditResult) {
+export async function persistAudit(
+  db: SignalDb,
+  tenantId: string,
+  projectId: string,
+  result: PageAuditResult,
+  extra?: { crawlRunId?: string; internalLinks?: string[] },
+) {
   const [saved] = await db
     .insert(pageAudits)
     .values({
@@ -99,6 +106,10 @@ export async function persistAudit(db: SignalDb, tenantId: string, projectId: st
       readinessScore: result.readinessScore,
       structuredDataTypes: result.structuredDataTypes,
       defects: result.defects as Array<Record<string, unknown>>,
+      crawlRunId: extra?.crawlRunId ?? null,
+      internalLinksJson: extra?.internalLinks ?? [],
+      h1Count: result.h1s.length,
+      imagesWithoutAlt: result.imagesWithoutAlt,
       dataOrigin: result.dataOrigin,
     })
     .returning();
@@ -150,6 +161,44 @@ export const JOB_HANDLERS: Record<string, Handler> = {
     const result = await crawlLiveUrl(url);
     const saved = await persistAudit(db, job.tenantId, project.id, result);
     return { result: { auditId: saved.id, readinessScore: saved.readinessScore }, actualCostCents: 0 };
+  },
+
+  async site_crawl({ db, job }) {
+    const project = await loadProject(db, job);
+    const { seedUrl, maxPages } = job.payload as { seedUrl?: string; maxPages?: number };
+    const target = seedUrl || `https://${project.primaryDomain}/`;
+    const prior = await db
+      .select({ url: pageAudits.url, contentHash: pageAudits.contentHash })
+      .from(pageAudits)
+      .where(and(eq(pageAudits.tenantId, job.tenantId), eq(pageAudits.projectId, project.id)));
+    const crawl = await runMultiPageSiteCrawl({
+      seedUrl: target,
+      maxPages: Math.min(25, maxPages ?? 12),
+      previousHashes: new Map(prior.map((p) => [p.url, p.contentHash])),
+    });
+    const runId = `crawl_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+    await db.insert(crawlRuns).values({
+      id: runId,
+      tenantId: job.tenantId,
+      projectId: project.id,
+      seedUrl: target,
+      status: 'completed',
+      maxPages: Math.min(25, maxPages ?? 12),
+      pagesDiscovered: crawl.pagesDiscovered,
+      pagesCrawled: crawl.pagesCrawled,
+      pagesUnchanged: crawl.pagesUnchanged,
+      totalDefects: crawl.groupedIssues.reduce((s, i) => s + i.affectedCount, 0),
+      orphanUrls: crawl.orphanUrls,
+      robotsSummary: crawl.robots as unknown as Record<string, unknown>,
+      groupedIssues: crawl.groupedIssues as unknown as Array<Record<string, unknown>>,
+      avgReadinessScore: crawl.avgReadinessScore,
+      dataOrigin: 'live_observed',
+      finishedAt: new Date(),
+    });
+    for (const p of crawl.pages) {
+      await persistAudit(db, job.tenantId, project.id, p, { crawlRunId: runId, internalLinks: p.internalLinks });
+    }
+    return { result: { crawlRunId: runId, pagesCrawled: crawl.pagesCrawled, groupedIssues: crawl.groupedIssues.length }, actualCostCents: 0 };
   },
 };
 

@@ -15,12 +15,15 @@ import {
 } from 'recharts';
 
 /**
- * Unslop-compliant calibrated provenance tag distinguishing live observations,
+ * Calibrated provenance tag distinguishing live observations, imported data,
  * controlled simulations, and pilot seed datasets.
  */
 export function OriginToken({ origin }: { origin: string }) {
   if (origin === 'live_observed') {
     return <Token label="Live" size="sm" />;
+  }
+  if (origin === 'imported') {
+    return <Token label="Imported" size="sm" />;
   }
   if (origin === 'simulated') {
     return <Token label="Simulated" size="sm" />;
@@ -60,7 +63,7 @@ export function StatMetric({
 
 /**
  * Primary chart moment: Multi-engine citation & mention comparison.
- * Restrained palette, muted gridlines, tabular mono labels.
+ * Restrained Stone & warm amber palette, muted gridlines, tabular labels.
  */
 export function EngineVisibilityChart({
   data,
@@ -75,7 +78,7 @@ export function EngineVisibilityChart({
   return (
     <Card padding={5}>
       <Stack direction="vertical" gap={3}>
-        <Stack direction="horizontal" justify="between" align="center">
+        <Stack direction="horizontal" justify="between" align="center" wrap="wrap" gap={2}>
           <Stack direction="vertical" gap={0.5}>
             <Text type="large" size="lg" weight="medium">
               Engine mention and citation rates
@@ -146,7 +149,7 @@ export function KnowledgeGraphPanel({
         <Stack direction="vertical" gap={1.5}>
           <Stack direction="vertical" gap={0.5}>
             <Text type="large" size="base" weight="medium">
-              Search Knowledge Graph
+              Search knowledge graph
             </Text>
             <Text type="supporting" size="sm" color="secondary" hasTabularNumbers>
               {graph.stats.nodeCount} connected entities and {graph.stats.edgeCount} provenance edges
@@ -198,7 +201,7 @@ export function DiffViewer({
   return (
     <Card padding={3}>
       <Stack direction="vertical" gap={0.5}>
-        {diff.slice(0, 28).map((line, i) => (
+        {diff.slice(0, 32).map((line, i) => (
           <Text
             key={i}
             type="code"
@@ -211,5 +214,77 @@ export function DiffViewer({
         ))}
       </Stack>
     </Card>
+  );
+}
+
+/**
+ * Astryx-native Markdown live preview renderer for the Visual Content Editor.
+ * Zero raw HTML / div elements; renders headings, bullets, blockquotes, tables, and body cleanly.
+ */
+export function MarkdownPreview({ markdown }: { markdown: string }) {
+  const lines = markdown.split('\n');
+  if (!markdown.trim()) {
+    return (
+      <Text type="supporting" size="sm" color="secondary">
+        Start writing or insert a structured section using the toolbar above.
+      </Text>
+    );
+  }
+  return (
+    <Stack direction="vertical" gap={2}>
+      {lines.map((raw, idx) => {
+        const line = raw.trim();
+        if (!line) return <Stack key={idx} height={4} />;
+        if (line.startsWith('### ')) {
+          return (
+            <Text key={idx} type="large" size="base" weight="semibold">
+              {line.slice(4)}
+            </Text>
+          );
+        }
+        if (line.startsWith('## ')) {
+          return (
+            <Text key={idx} type="large" size="lg" weight="medium">
+              {line.slice(3)}
+            </Text>
+          );
+        }
+        if (line.startsWith('# ')) {
+          return (
+            <Text key={idx} type="display-3" size="xl" weight="medium">
+              {line.slice(2)}
+            </Text>
+          );
+        }
+        if (line.startsWith('- ') || line.startsWith('* ')) {
+          return (
+            <Text key={idx} type="body" size="sm">
+              • {line.slice(2)}
+            </Text>
+          );
+        }
+        if (line.startsWith('> ')) {
+          return (
+            <Card key={idx} padding={2}>
+              <Text type="supporting" size="sm" color="secondary">
+                {line.slice(2)}
+              </Text>
+            </Card>
+          );
+        }
+        if (line.startsWith('|')) {
+          return (
+            <Text key={idx} type="code" size="xsm" hasTabularNumbers>
+              {line}
+            </Text>
+          );
+        }
+        return (
+          <Text key={idx} type="body" size="sm">
+            {line.replace(/\*\*(.+?)\*\*/g, '$1')}
+          </Text>
+        );
+      })}
+    </Stack>
   );
 }
