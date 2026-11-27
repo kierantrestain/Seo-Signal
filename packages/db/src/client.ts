@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import { drizzle as drizzlePglite, type PgliteDatabase } from 'drizzle-orm/pglite';
 import { drizzle as drizzlePg, type NodePgDatabase } from 'drizzle-orm/node-postgres';
@@ -307,6 +308,9 @@ export async function createDatabase(options?: {
   }
 
   const dataDir = options?.pglitePath ?? process.env.SIGNAL_PGLITE_PATH ?? 'memory://';
+  if (dataDir !== 'memory://') {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
   const client = dataDir === 'memory://' ? new PGlite() : new PGlite(dataDir);
   await client.waitReady;
   await client.exec(SCHEMA_DDL);
