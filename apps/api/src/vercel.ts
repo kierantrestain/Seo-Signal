@@ -13,7 +13,10 @@ let appPromise: Promise<FastifyInstance> | null = null;
 async function getApp(): Promise<FastifyInstance> {
   const masterKey = process.env.SIGNAL_MASTER_KEY;
   if (!masterKey || masterKey.length < 32) throw new Error('SIGNAL_MASTER_KEY (>= 32 chars) is required');
-  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required');
+  const dbUrl = process.env.DATABASE_URL ?? '';
+  if (!dbUrl.startsWith('postgres://') && !dbUrl.startsWith('postgresql://')) {
+    throw new Error('DATABASE_URL must be a postgres:// or postgresql:// connection string');
+  }
   const { db } = await createDatabase({
     databaseUrl: process.env.DATABASE_URL,
     runMigrations: false,

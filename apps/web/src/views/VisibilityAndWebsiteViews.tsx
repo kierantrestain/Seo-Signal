@@ -180,8 +180,8 @@ export function VisibilitySection({
 
       {tab === 'monitor' && (
         <Stack direction="vertical" gap={4}>
-          <Grid columns={4} gap={3}>
-            {data.engines.slice(0, 8).map((eng) => {
+          <Grid columns={{ minWidth: 210, max: 4 }} gap={3}>
+            {data.engines.map((eng) => {
               const ready = configuredProviders.has(eng.requiredSecretKey);
               const stats = data.visibilitySummary.byEngine.find((b) => b.engine === eng.engine);
               return (
@@ -218,7 +218,7 @@ export function VisibilitySection({
                   onClick={() => setUseReplay((v) => !v)}
                 />
               </Stack>
-              <Grid columns={3} gap={3}>
+              <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
                 <Stack>
                   <TextInput label="Buyer prompt" value={query} onChange={setQuery} placeholder="Ask what buyers ask AI assistants" />
                 </Stack>
@@ -248,7 +248,7 @@ export function VisibilitySection({
             </Stack>
           </Card>
 
-          <Grid columns={2} gap={4}>
+          <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
             <Card padding={4}>
               <Stack direction="vertical" gap={3}>
                 <Stack direction="horizontal" justify="between" align="center">
@@ -371,7 +371,7 @@ export function VisibilitySection({
       )}
 
       {tab === 'competitors' && (
-        <Grid columns={2} gap={4}>
+        <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
           <Card padding={4}>
             <Stack direction="vertical" gap={3}>
               <Text type="large" size="base" weight="medium">Share of voice by cited domain</Text>
@@ -420,7 +420,7 @@ export function VisibilitySection({
       )}
 
       {tab === 'citations' && (
-        <Grid columns={2} gap={4}>
+        <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
           <Card padding={4}>
             <Stack direction="vertical" gap={3}>
               <Text type="large" size="base" weight="medium">All observed citation sources ({citationByDomain.length})</Text>
@@ -632,14 +632,14 @@ export function WebsiteSection({
 
           {latestCrawl && (
             <Stack direction="vertical" gap={4}>
-              <Grid columns={4} gap={4}>
+              <Grid columns={{ minWidth: 210, max: 4 }} gap={4}>
                 <StatMetric label="Pages crawled" value={String(latestCrawl.pagesCrawled)} comparison={`${latestCrawl.pagesDiscovered} discovered · ${latestCrawl.pagesUnchanged} unchanged`} />
                 <StatMetric label="Mean readiness" value={`${Math.round(latestCrawl.avgReadinessScore)}/100`} comparison={`Run ${latestCrawl.id}`} />
                 <StatMetric label="Grouped defects" value={String(latestCrawl.totalDefects)} comparison={`${latestCrawl.groupedIssues.length} distinct issue classes`} />
                 <StatMetric label="Orphan pages" value={String(latestCrawl.orphanUrls.length)} comparison="Pages found in sitemap without internal links" />
               </Grid>
 
-              <Grid columns={2} gap={4}>
+              <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
                 <Card padding={4}>
                   <Stack direction="vertical" gap={2}>
                     <Text type="large" size="base" weight="medium">Grouped technical issues</Text>
@@ -695,7 +695,7 @@ export function WebsiteSection({
 
       {tab === 'audits' && (
         <Stack direction="vertical" gap={4}>
-          <Grid columns={2} gap={4}>
+          <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
             <Card padding={4}>
               <Stack direction="vertical" gap={3}>
                 <Text type="large" size="base" weight="medium">Inspect single URL or pasted HTML</Text>
@@ -722,7 +722,7 @@ export function WebsiteSection({
                 />
                 <Button label={busy ? 'Measuring…' : 'Run Lighthouse audit'} variant="secondary" isDisabled={busy} onClick={() => void handleRunLighthouse()} />
                 {lhResult && (
-                  <Grid columns={4} gap={2}>
+                  <Grid columns={{ minWidth: 210, max: 4 }} gap={2}>
                     <StatMetric label="Perf" value={lhResult.performanceScore != null ? String(lhResult.performanceScore) : '—'} comparison={`LCP ${lhResult.lcpMs != null ? `${Math.round(lhResult.lcpMs)}ms` : '—'}`} />
                     <StatMetric label="A11y" value={lhResult.accessibilityScore != null ? String(lhResult.accessibilityScore) : '—'} comparison={`CLS ${lhResult.cls != null ? lhResult.cls.toFixed(2) : '—'}`} />
                     <StatMetric label="Best" value={lhResult.bestPracticesScore != null ? String(lhResult.bestPracticesScore) : '—'} comparison={`INP ${lhResult.inpMs != null ? `${Math.round(lhResult.inpMs)}ms` : '—'}`} />
@@ -749,7 +749,7 @@ export function WebsiteSection({
       )}
 
       {tab === 'logs' && (
-        <Grid columns={2} gap={4}>
+        <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
           <Card padding={4}>
             <Stack direction="vertical" gap={3}>
               <Text type="large" size="base" weight="medium">Ingest web server access logs</Text>

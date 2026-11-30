@@ -20,6 +20,17 @@ export interface TenantBackupBundle {
     strategyMemory: Array<typeof schema.strategyMemory.$inferSelect>;
     approvals: Array<typeof schema.approvals.$inferSelect>;
     revenueEvents: Array<typeof schema.revenueEvents.$inferSelect>;
+    prompts?: Array<typeof schema.prompts.$inferSelect>;
+    crawlRuns?: Array<typeof schema.crawlRuns.$inferSelect>;
+    rankSnapshots?: Array<typeof schema.rankSnapshots.$inferSelect>;
+    backlinks?: Array<typeof schema.backlinks.$inferSelect>;
+    crawlerLogEvents?: Array<typeof schema.crawlerLogEvents.$inferSelect>;
+    publishConnectors?: Array<typeof schema.publishConnectors.$inferSelect>;
+    automationTasks?: Array<typeof schema.automationTasks.$inferSelect>;
+    savedViews?: Array<typeof schema.savedViews.$inferSelect>;
+    generatedReports?: Array<typeof schema.generatedReports.$inferSelect>;
+    schedules?: Array<typeof schema.schedules.$inferSelect>;
+    auditLogs?: Array<typeof schema.auditLogs.$inferSelect>;
   };
 }
 
@@ -44,6 +55,17 @@ export async function exportTenantBackup(db: SignalDb, tenantId: string): Promis
     strategyMemory,
     approvals,
     revenueEvents,
+    prompts,
+    crawlRuns,
+    rankSnapshots,
+    backlinks,
+    crawlerLogEvents,
+    publishConnectors,
+    automationTasks,
+    savedViews,
+    generatedReports,
+    schedules,
+    auditLogs,
   ] = await Promise.all([
     db.select().from(schema.projects).where(eq(schema.projects.tenantId, tenantId)),
     db.select().from(schema.keywords).where(eq(schema.keywords.tenantId, tenantId)),
@@ -55,6 +77,17 @@ export async function exportTenantBackup(db: SignalDb, tenantId: string): Promis
     db.select().from(schema.strategyMemory).where(eq(schema.strategyMemory.tenantId, tenantId)),
     db.select().from(schema.approvals).where(eq(schema.approvals.tenantId, tenantId)),
     db.select().from(schema.revenueEvents).where(eq(schema.revenueEvents.tenantId, tenantId)),
+    db.select().from(schema.prompts).where(eq(schema.prompts.tenantId, tenantId)),
+    db.select().from(schema.crawlRuns).where(eq(schema.crawlRuns.tenantId, tenantId)),
+    db.select().from(schema.rankSnapshots).where(eq(schema.rankSnapshots.tenantId, tenantId)),
+    db.select().from(schema.backlinks).where(eq(schema.backlinks.tenantId, tenantId)),
+    db.select().from(schema.crawlerLogEvents).where(eq(schema.crawlerLogEvents.tenantId, tenantId)),
+    db.select().from(schema.publishConnectors).where(eq(schema.publishConnectors.tenantId, tenantId)),
+    db.select().from(schema.automationTasks).where(eq(schema.automationTasks.tenantId, tenantId)),
+    db.select().from(schema.savedViews).where(eq(schema.savedViews.tenantId, tenantId)),
+    db.select().from(schema.generatedReports).where(eq(schema.generatedReports.tenantId, tenantId)),
+    db.select().from(schema.schedules).where(eq(schema.schedules.tenantId, tenantId)),
+    db.select().from(schema.auditLogs).where(eq(schema.auditLogs.tenantId, tenantId)),
   ]);
 
   const data = {
@@ -69,10 +102,21 @@ export async function exportTenantBackup(db: SignalDb, tenantId: string): Promis
     strategyMemory,
     approvals,
     revenueEvents,
+    prompts,
+    crawlRuns,
+    rankSnapshots,
+    backlinks,
+    crawlerLogEvents,
+    publishConnectors,
+    automationTasks,
+    savedViews,
+    generatedReports,
+    schedules,
+    auditLogs,
   };
 
   return {
-    schemaVersion: '1.0.0',
+    schemaVersion: '1.1.0',
     exportedAt: new Date().toISOString(),
     tenantId,
     sha256: computeChecksum(data),
@@ -151,5 +195,38 @@ export async function restoreTenantBackup(
   }
   for (const rev of bundle.data.revenueEvents) {
     await db.insert(schema.revenueEvents).values(reviveDates(rev as Record<string, unknown>, ['occurredAt']) as typeof schema.revenueEvents.$inferInsert).onConflictDoNothing();
+  }
+  for (const pr of bundle.data.prompts ?? []) {
+    await db.insert(schema.prompts).values(reviveDates(pr as Record<string, unknown>, ['createdAt', 'lastRunAt']) as typeof schema.prompts.$inferInsert).onConflictDoNothing();
+  }
+  for (const cr of bundle.data.crawlRuns ?? []) {
+    await db.insert(schema.crawlRuns).values(reviveDates(cr as Record<string, unknown>, ['startedAt', 'finishedAt']) as typeof schema.crawlRuns.$inferInsert).onConflictDoNothing();
+  }
+  for (const rs of bundle.data.rankSnapshots ?? []) {
+    await db.insert(schema.rankSnapshots).values(reviveDates(rs as Record<string, unknown>, ['observedAt']) as typeof schema.rankSnapshots.$inferInsert).onConflictDoNothing();
+  }
+  for (const bl of bundle.data.backlinks ?? []) {
+    await db.insert(schema.backlinks).values(reviveDates(bl as Record<string, unknown>, ['observedAt']) as typeof schema.backlinks.$inferInsert).onConflictDoNothing();
+  }
+  for (const cl of bundle.data.crawlerLogEvents ?? []) {
+    await db.insert(schema.crawlerLogEvents).values(reviveDates(cl as Record<string, unknown>, ['observedAt']) as typeof schema.crawlerLogEvents.$inferInsert).onConflictDoNothing();
+  }
+  for (const pc of bundle.data.publishConnectors ?? []) {
+    await db.insert(schema.publishConnectors).values(reviveDates(pc as Record<string, unknown>, ['createdAt', 'updatedAt', 'lastVerifiedAt']) as typeof schema.publishConnectors.$inferInsert).onConflictDoNothing();
+  }
+  for (const at of bundle.data.automationTasks ?? []) {
+    await db.insert(schema.automationTasks).values(reviveDates(at as Record<string, unknown>, ['createdAt', 'finishedAt']) as typeof schema.automationTasks.$inferInsert).onConflictDoNothing();
+  }
+  for (const sv of bundle.data.savedViews ?? []) {
+    await db.insert(schema.savedViews).values(reviveDates(sv as Record<string, unknown>, ['createdAt']) as typeof schema.savedViews.$inferInsert).onConflictDoNothing();
+  }
+  for (const gr of bundle.data.generatedReports ?? []) {
+    await db.insert(schema.generatedReports).values(reviveDates(gr as Record<string, unknown>, ['createdAt']) as typeof schema.generatedReports.$inferInsert).onConflictDoNothing();
+  }
+  for (const sc of bundle.data.schedules ?? []) {
+    await db.insert(schema.schedules).values(reviveDates(sc as Record<string, unknown>, ['nextRunAt', 'lastRunAt', 'createdAt', 'updatedAt']) as typeof schema.schedules.$inferInsert).onConflictDoNothing();
+  }
+  for (const al of bundle.data.auditLogs ?? []) {
+    await db.insert(schema.auditLogs).values(reviveDates(al as Record<string, unknown>, ['createdAt']) as typeof schema.auditLogs.$inferInsert).onConflictDoNothing();
   }
 }

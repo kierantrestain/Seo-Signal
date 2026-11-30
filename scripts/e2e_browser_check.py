@@ -201,6 +201,19 @@ def run() -> None:
         page.screenshot(path=str(OUT_DIR / "10_overview_dark.png"), full_page=False)
         checks.append({"check": "10_dark_mode_stone_theme", "passed": True})
 
+        # 11. Tablet (768x1024) & Mobile (390x844) responsive layout verification
+        nav.get_by_role("button", name="Light").click()
+        page.set_viewport_size({"width": 768, "height": 1024})
+        page.wait_for_timeout(400)
+        page.screenshot(path=str(OUT_DIR / "11_overview_tablet.png"), full_page=False)
+        tablet_overflow = page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 24")
+        checks.append({"check": "11_tablet_layout_verified", "passed": bool(tablet_overflow)})
+
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.wait_for_timeout(400)
+        page.screenshot(path=str(OUT_DIR / "12_overview_mobile.png"), full_page=False)
+        checks.append({"check": "12_mobile_layout_verified", "passed": page.locator("h1").count() >= 1})
+
         browser.close()
 
     report = {

@@ -105,6 +105,7 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
   const [savedViews, setSavedViews] = useState<SavedViewRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [onboardingNotice, setOnboardingNotice] = useState<string | null>(null);
   const [globalQuery, setGlobalQuery] = useState('');
   const [activeTenantId, setActiveTenantId] = useState<string>(initialTenantId);
 
@@ -282,6 +283,7 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
 
   const sideNav = (
     <SideNav
+      collapsible
       header={
         <Stack direction="horizontal" align="center" justify="between" paddingInline={2} paddingBlock={1}>
           <Stack direction="horizontal" align="center" gap={2}>
@@ -426,18 +428,12 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
   const topNav = (
     <TopNav
       heading={
-        <Stack direction="vertical" gap={0.5}>
-          <Text type="large" size="lg" weight="medium" as="h1">
-            {meta.title}
-          </Text>
-          <Text type="supporting" size="xsm" color="secondary">
-            {meta.subtitle}
-          </Text>
-        </Stack>
+        <Text type="large" size="lg" weight="medium" as="h1">
+          {meta.title}
+        </Text>
       }
       endContent={
-        <Stack direction="horizontal" gap={2} align="center" wrap="wrap">
-          {overview && <Token label={overview.project.primaryDomain} size="sm" />}
+        <Stack direction="horizontal" gap={1.5} align="center">
           <Selector
             label="Date range"
             isLabelHidden
@@ -451,7 +447,6 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
               { value: 'all', label: 'All time' },
             ]}
           />
-          <Button label="Save view" variant="ghost" size="sm" icon={<Icon icon={Bookmark} size="sm" />} onClick={() => void handlePinCurrentView()} />
           <Button label="Refresh" variant="secondary" size="sm" onClick={() => void loadAll(activeProjectId)} />
         </Stack>
       }
@@ -462,7 +457,19 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
     <Theme theme={themes[defaultThemeSlug]} mode={mode}>
       <AppShell sideNav={sideNav} topNav={topNav} contentPadding={6} height="fill">
         <Stack direction="vertical" gap={5} maxWidth={1480}>
+          <Stack direction="horizontal" justify="between" align="center" wrap="wrap" gap={2}>
+            <Text type="supporting" size="sm" color="secondary">
+              {meta.subtitle}
+            </Text>
+            <Stack direction="horizontal" gap={1.5} align="center" wrap="wrap">
+              {overview && <Token label={overview.project.primaryDomain} size="sm" />}
+              <Button label="Save view" variant="ghost" size="sm" icon={<Icon icon={Bookmark} size="sm" />} onClick={() => void handlePinCurrentView()} />
+            </Stack>
+          </Stack>
           {error && <Banner status="error" title="API connection issue" description={error} />}
+          {onboardingNotice && (
+            <Banner status="info" title="Workspace onboarding complete" description={onboardingNotice} />
+          )}
 
           {loading && !overview ? (
             <Card padding={6}>
@@ -473,7 +480,11 @@ export function App({ session, activeMembership, signOut }: SessionContextValue)
           ) : activeSection === 'onboarding' ? (
             <OnboardingView
               onCancel={projects.length ? () => setActiveSection('overview') : undefined}
-              onCreated={(id) => {
+              onCreated={(id, result) => {
+                setError(null);
+                setOnboardingNotice(
+                  `Workspace created for ${result.project.name}: ${result.initialAudit.completed} page(s) audited, ${result.portfolio.keywords} keywords & ${result.portfolio.prompts} prompts seeded.${result.monitoring.status === 'needs_provider_key' ? ' Add an AI provider key in Settings → Integrations to enable live AI citation monitoring.' : ''}`,
+                );
                 setActiveSection('overview');
                 void loadAll(id);
               }}

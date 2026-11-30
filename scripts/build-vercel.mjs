@@ -31,6 +31,17 @@ fs.writeFileSync(
 const config = {
   version: 3,
   routes: [
+    {
+      src: '/(.*)',
+      headers: {
+        'x-content-type-options': 'nosniff',
+        'x-frame-options': 'DENY',
+        'referrer-policy': 'strict-origin-when-cross-origin',
+        'strict-transport-security': 'max-age=31536000; includeSubDomains',
+        'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+      },
+      continue: true,
+    },
     { src: '/assets/(.*)', headers: { 'cache-control': 'public, max-age=31536000, immutable' }, continue: true },
     { src: '/api/(.*)', dest: '/api' },
     { handle: 'filesystem' },

@@ -65,10 +65,11 @@ describe('@signal/api completion endpoints', () => {
     await dbHandle.close();
   });
 
-  it('reports integration status across all 13 providers and reflects stored vault secrets', async () => {
+  it('reports integration status across all 14 providers and reflects stored vault secrets', async () => {
     const before = await app.inject({ method: 'GET', url: '/api/integrations/status', headers: owner() });
     expect(before.statusCode).toBe(200);
-    expect(before.json().integrations.length).toBe(13);
+    expect(before.json().integrations.length).toBe(14);
+    expect(before.json().integrations.some((i: { provider: string }) => i.provider === 'ovelio')).toBe(true);
     expect(before.json().integrations.find((i: { provider: string }) => i.provider === 'dataforseo').configured).toBe(false);
 
     const store = await app.inject({

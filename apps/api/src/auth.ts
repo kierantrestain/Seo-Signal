@@ -9,6 +9,7 @@ import {
   createSession,
   createTenant,
   createUser,
+  eq,
   findUserByEmail,
   getMembershipRole,
   listApiTokens,
@@ -22,12 +23,13 @@ import {
   revokeApiToken,
   revokeSession,
   SESSION_TTL_MS,
+  tenants,
   upsertMembership,
   verifyLogin,
   type AuthenticatedUser,
   type SignalDb,
 } from '@signal/db';
-import { canGrantRole, hasPermission, isRole, type Permission, type TenantContext } from '@signal/contracts';
+import { canGrantRole, canManageMember, evaluateLicense, hasPermission, isRole, type Permission, type TenantContext } from '@signal/contracts';
 
 export const SESSION_COOKIE = 'signal_session';
 export const CSRF_HEADER = 'x-requested-with';
@@ -261,6 +263,17 @@ export async function registerAuth(app: FastifyInstance, options: AuthOptions): 
     const body = (req.body ?? {}) as { email?: string; name?: string; role?: string; temporaryPassword?: string };
     if (!isRole(body.role)) throw httpError(400, 'role must be one of owner, admin, editor, analyst, viewer');
     if (!canGrantRole(req.tenantCtx.role, body.role)) throw httpError(403, `Your role cannot grant ${body.role}`);
+    const [tenant] = await db.select().from(tenants).where(eq(tenants.id, req.tenantCtx.tenantId));
+    if (tenant) {
+      const ent = evaluateLicense(tenant.licenseTier, tenant.licenseKey);
+      const existing = await listTenantMembers(db, req.tenantCtx.tenantId);
+      if (existing.length >= ent.maxMembers) {
+        throw httpError(
+          403,
+          `LICENSE_LIMIT_EXCEEDED: ${ent.tier} license allows up to ${ent.maxMembers} workspace members.`,
+        );
+      }
+    }
     let user = await findUserByEmail(db, String(body.email ?? ''));
     if (!user) {
       if (!body.temporaryPassword) throw httpError(400, 'No account exists for this email; supply temporaryPassword to create one');
@@ -278,7 +291,7 @@ export async function registerAuth(app: FastifyInstance, options: AuthOptions): 
     if (!isRole(body.role)) throw httpError(400, 'Invalid role');
     const current = await getMembershipRole(db, req.tenantCtx.tenantId, userId);
     if (!current) throw httpError(404, 'Member not found');
-    if (!canGrantRole(req.tenantCtx.role, body.role) || !canGrantRole(req.tenantCtx.role, current)) {
+    if (!canGrantRole(req.tenantCtx.role, body.role) || !canManageMember(req.tenantCtx.role, current)) {
       throw httpError(403, 'You cannot change a member at or above your own role');
     }
     await assertOwnerRemains(db, req.tenantCtx.tenantId, userId, body.role);
@@ -291,7 +304,9 @@ export async function registerAuth(app: FastifyInstance, options: AuthOptions): 
     const { userId } = req.params as { userId: string };
     const current = await getMembershipRole(db, req.tenantCtx.tenantId, userId);
     if (!current) throw httpError(404, 'Member not found');
-    if (!canGrantRole(req.tenantCtx.role, current)) throw httpError(403, 'You cannot remove a member above your role');
+    if (!canManageMember(req.tenantCtx.role, current)) {
+      throw httpError(403, 'You cannot remove a member at or above your own role');
+    }
     await removeMembership(db, req.tenantCtx.tenantId, userId);
     return { removed: true };
   });

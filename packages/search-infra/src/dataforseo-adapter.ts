@@ -196,6 +196,9 @@ export class DataForSeoClient {
   }): Promise<{ keywords: KeywordMetricRecord[]; costCents: number }> {
     const loc = locationCodeFor(params.market);
     const lang = languageCodeFor(params.language);
+    const uniqueSeeds = Array.from(new Set(params.seeds.map((s) => s.trim()).filter(Boolean))).slice(0, 5);
+    if (uniqueSeeds.length === 0) return { keywords: [], costCents: 0 };
+    const perSeedLimit = Math.min(100, Math.max(5, Math.ceil((params.limit ?? 30) / uniqueSeeds.length)));
     const { tasks, costUsd } = await this.post<{
       result?: Array<{
         items?: Array<{
@@ -210,19 +213,28 @@ export class DataForSeoClient {
           search_intent_info?: { main_intent?: string | null };
         }>;
       }>;
-    }>('/v3/dataforseo_labs/google/keyword_suggestions/live', [
-      {
-        keyword: params.seeds[0],
+    }>(
+      '/v3/dataforseo_labs/google/keyword_suggestions/live',
+      uniqueSeeds.map((seed) => ({
+        keyword: seed,
         location_code: loc,
         language_code: lang,
         include_seed_keyword: true,
-        limit: Math.min(100, params.limit ?? 30),
-      },
-    ]);
+        limit: perSeedLimit,
+      })),
+    );
 
-    const items = tasks[0]?.result?.[0]?.items ?? [];
+    const seenTerms = new Set<string>();
+    const items = tasks.flatMap((t) => t.result?.[0]?.items ?? []);
     const keywords: KeywordMetricRecord[] = items
-      .filter((i) => typeof i.keyword === 'string' && i.keyword.trim().length > 0)
+      .filter((i) => {
+        if (typeof i.keyword !== 'string' || !i.keyword.trim()) return false;
+        const norm = i.keyword.trim().toLowerCase();
+        if (seenTerms.has(norm)) return false;
+        seenTerms.add(norm);
+        return true;
+      })
+      .slice(0, Math.min(100, params.limit ?? 30))
       .map((i) => {
         const term = i.keyword!.trim();
         const info = i.keyword_info;

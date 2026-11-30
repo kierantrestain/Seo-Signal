@@ -244,22 +244,24 @@ export class DurableJobQueue {
     });
   }
 
-  /** Crash recovery: running jobs whose lease expired with no attempts left are failed and released. */
+  /** Crash recovery: running jobs whose lease expired with no attempts left are failed and released atomically. */
   async failExhaustedLeases(): Promise<number> {
-    const dead = rowsOf<{ id: string; project_id: string; reserved: number }>(
-      await this.db.execute(sql`
-        WITH d AS (
-          SELECT id, project_id, reserved_cents AS reserved FROM jobs
-          WHERE status = 'running' AND lease_expires_at <= NOW() AND attempts >= max_attempts
-          FOR UPDATE SKIP LOCKED
-        )
-        UPDATE jobs j SET status = 'failed', error_message = 'LEASE_EXPIRED: worker stopped responding after final attempt',
-          lease_owner = NULL, lease_expires_at = NULL, reserved_cents = 0, finished_at = NOW(), updated_at = NOW()
-        FROM d WHERE j.id = d.id
-        RETURNING d.id, d.project_id, d.reserved`),
-    );
-    for (const r of dead) await releaseReservation(this.db, r.project_id, Number(r.reserved));
-    return dead.length;
+    return this.db.transaction(async (tx) => {
+      const dead = rowsOf<{ id: string; project_id: string; reserved: number }>(
+        await tx.execute(sql`
+          WITH d AS (
+            SELECT id, project_id, reserved_cents AS reserved FROM jobs
+            WHERE status = 'running' AND lease_expires_at <= NOW() AND attempts >= max_attempts
+            FOR UPDATE SKIP LOCKED
+          )
+          UPDATE jobs j SET status = 'failed', error_message = 'LEASE_EXPIRED: worker stopped responding after final attempt',
+            lease_owner = NULL, lease_expires_at = NULL, reserved_cents = 0, finished_at = NOW(), updated_at = NOW()
+          FROM d WHERE j.id = d.id
+          RETURNING d.id, d.project_id, d.reserved`),
+      );
+      for (const r of dead) await releaseReservation(tx, r.project_id, Number(r.reserved));
+      return dead.length;
+    });
   }
 
   async get(tenantId: string, jobId: string): Promise<JobRow | null> {

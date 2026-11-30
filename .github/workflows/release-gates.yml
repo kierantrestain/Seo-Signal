@@ -1,0 +1,83 @@
+name: SIGNAL Release Gates
+
+on:
+  push:
+    branches: [main, feat/signal-v1]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Typecheck, Unit, Security, PG16, Benchmarks, Astryx & Vercel Build
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: signal
+          POSTGRES_PASSWORD: signal-ci-password
+          POSTGRES_DB: postgres
+        ports:
+          - 5544:5432
+        options: >-
+          --health-cmd="pg_isready -U signal -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck all workspaces
+        run: pnpm typecheck
+
+      - name: Unit, integration & security tests (PGlite)
+        run: pnpm test
+
+      - name: Real PostgreSQL 16 concurrency & migration tests
+        env:
+          SIGNAL_TEST_PG_ADMIN_URL: postgres://signal:signal-ci-password@127.0.0.1:5544/postgres
+          SIGNAL_TEST_PG_MIGRATION_URL: postgres://signal:signal-ci-password@127.0.0.1:5544/signal_mig_test
+        run: |
+          node -e "import('pg').then(async ({default:pg})=>{const c=new pg.Client({connectionString:process.env.SIGNAL_TEST_PG_ADMIN_URL});await c.connect();await c.query('CREATE DATABASE signal_mig_test');await c.end();})"
+          pnpm test:pg
+
+      - name: Python research worker tests
+        run: pnpm test:python
+
+      - name: Mandatory quantitative & held-out benchmarks
+        run: pnpm test:benchmarks
+
+      - name: Production web & Vercel Build Output API v3 build
+        run: pnpm build:vercel
+
+      - name: Astryx design system verification
+        working-directory: apps/web
+        run: pnpm exec astryx doctor --built .
+
+      - name: Validate Docker Compose configuration
+        env:
+          POSTGRES_PASSWORD: ci-placeholder-password
+          SIGNAL_MASTER_KEY: ci-placeholder-master-key-at-least-32-chars
+          SIGNAL_BOOTSTRAP_TOKEN: ci-placeholder-bootstrap-token
+        run: docker compose config -q

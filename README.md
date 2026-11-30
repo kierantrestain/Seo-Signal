@@ -1,45 +1,59 @@
-# SIGNAL — Search Intelligence Engine
+# SIGNAL V1.0 — Search Intelligence Platform
 
-Commercial, self-improving SEO, GEO, AEO, and Search Intelligence platform combining deterministic technical auditing, grounded multi-engine AI visibility measurement, a proprietary Search Knowledge Graph, pre-spend retrieval simulation, controlled adaptive optimisation, and OVELIO revenue attribution in one unified TypeScript + React 19 + Meta Astryx + PostgreSQL application.
+Commercial, self-hostable and cloud-deployable SEO, GEO, AEO, and AI Search Visibility platform combining multi-page technical auditing, grounded multi-engine AI visibility measurement, a proprietary Search Knowledge Graph, pre-spend retrieval simulation, controlled versioned adaptive optimisation, executable AI workforce specialists, white-label binary PDF reporting, and OVELIO revenue attribution.
 
-## Quick Start (Zero-Config Local Development)
+Built in TypeScript + React 19 + Meta Astryx (Stone theme) + Fastify + PostgreSQL.
+
+## Quick Start (Local Development)
 
 ```bash
 pnpm install
-pnpm dev
+# Optional: enable fictional demo workspaces (development only; ignored in NODE_ENV=production)
+SIGNAL_SEED_DEMO=true pnpm dev
 ```
 
-- **Web App (Astryx Stone UI)**: `http://localhost:5173`
-- **Fastify REST API**: `http://localhost:4000` (defaults to embedded real PostgreSQL via `@electric-sql/pglite` persisted under `.signal-data/pglite`, or connects to PostgreSQL 16 when `DATABASE_URL` is set)
-- **MCP Server**: `pnpm dev:mcp`
+- **Web App (9-Section Astryx Stone UI)**: `http://localhost:5173`
+- **Fastify REST API**: `http://localhost:4000` (uses embedded PGlite at `.signal-data/pglite` in development; requires PostgreSQL `DATABASE_URL` in production)
+- **MCP Server**: `SIGNAL_API_TOKEN=<token> pnpm dev:mcp`
 
-## Docker / Commercial Self-Hosted Deployment
+## Commercial Deployment
+
+- **Self-Hosted Docker Compose (Customer-Owned Infrastructure)**:
+  ```bash
+  cp .env.example .env
+  # Fill POSTGRES_PASSWORD, SIGNAL_MASTER_KEY (openssl rand -base64 48), SIGNAL_BOOTSTRAP_TOKEN
+  docker compose up -d --build
+  ```
+  Starts hardened `postgres:16-alpine`, non-root SIGNAL API (`127.0.0.1:4000`), persistent background worker (`worker.mjs`), and Nginx web frontend (`127.0.0.1:5173`). Put Caddy/Nginx/Traefik TLS in front for public HTTPS.
+- **Hosted Vercel + Neon PostgreSQL**:
+  `pnpm build:vercel` runs checksummed migrations over `DATABASE_URL_UNPOOLED`, builds `@signal/web`, bundles `@signal/api` into Vercel Build Output API v3 (`.vercel/output`), and registers `/api/cron/tick` with production security headers. For high-frequency crawls/schedules beyond serverless limits, run the Docker `worker` service against the same Neon database.
+
+See [Deployment, Self-Hosting & Migration Guide](docs/DEPLOYMENT_GUIDE.md) for full instructions covering backups (`scripts/pg-backup.sh`), restores (`scripts/pg-restore.sh`), upgrades, rollbacks, HTTPS, and offline perpetual licensing.
+
+## Verification & Release Gates
 
 ```bash
-docker compose up --build
+pnpm check            # Typecheck + Vitest unit/integration/security + Quantitative & held-out benchmarks + Python worker tests
+pnpm test:pg          # Real PostgreSQL 16 concurrency (30-way budget locking) & migration tests
+pnpm test:benchmarks  # 50-case Brand Detection, 40-case Citation Extraction, 27-class Technical SEO, Held-out suite & BM25 simulation
+pnpm build:vercel     # Production web + API bundle + Vercel Build Output API v3
+python3 scripts/e2e_browser_check.py  # Live Playwright E2E across all 9 sections, PDF download, Dark mode & responsive viewports
 ```
 
-Starts PostgreSQL 16 (`postgres:16-alpine`), SIGNAL API (`:4000`), SIGNAL Web (`:5173`), and the isolated Python 3.12 research worker (`workers/python-research`).
+## Documentation
 
-## Verification & Benchmarks
-
-```bash
-pnpm check            # Typecheck + Vitest unit/integration + Quantitative benchmarks + Python worker tests
-pnpm test:benchmarks  # Runs 50-case Brand Detection, 40-case Citation Extraction, 21-defect Technical SEO, and BM25 simulation benchmarks
-```
-
-See [docs/benchmarks/BENCHMARK_REPORT.md](docs/benchmarks/BENCHMARK_REPORT.md) for measured precision, recall, accuracy, latency, and compute cost metrics.
-
-## Architecture & Documentation
+- [Release Notes — SIGNAL V1.0.0](docs/RELEASE_NOTES_V1.0.0.md)
+- [Deployment, Self-Hosting & Migration Guide](docs/DEPLOYMENT_GUIDE.md)
+- [Commercial Demonstration & Customer Onboarding Guide](docs/COMMERCIAL_ONBOARDING_GUIDE.md)
+- [Capability Audit & Release Gate Matrix](docs/CAPABILITY_AUDIT.md)
+- [Measured Quantitative Benchmark Report](docs/benchmarks/BENCHMARK_REPORT.md)
 - [System Architecture](docs/architecture/ARCHITECTURE.md)
-- [ADR-001: Foundation Selection (Canonry vs Elmo vs Ansvisor vs OpenSEO)](docs/architecture/ADR-001-foundation-selection.md)
-- [ADR-002: Storage, Multi-Tenancy, Durable Jobs & Security](docs/architecture/ADR-002-storage-and-jobs.md)
-- [ADR-003: Proprietary SIGNAL Intelligence Core & 10-Stage Loop](docs/architecture/ADR-003-signal-intelligence.md)
-- [ADR-004: Meta Astryx Design System & Unslop Direction](docs/architecture/ADR-004-design-system.md)
-- [41-Repository Research & Adoption Matrix](docs/research/REPOSITORY_MATRIX.md)
-- [REA Competitor Research](docs/research/REA_COMPETITOR_RESEARCH.md)
+- [ADRs (001–004)](docs/architecture/ADR-001-foundation-selection.md)
 - [Third-Party License Ledger](docs/research/LICENSES.md)
-- [Compact SIGNAL Skill Library](skills/README.md)
 
-## Pilot Workspaces & Provenance Policy
-Three pilot workspaces are pre-seeded on initial boot (**SWDR**, **OVELIO**, and **Bang On Entertainment**) and explicitly tagged `Pilot seed` (`dataOrigin: "demo_seed"`). All live URL audits, live BYOK provider probes, and OVELIO webhook events are tagged `Live` (`live_observed`); all retrieval simulations and offline probes without API keys are tagged `Simulated` (`simulated`).
+## Provenance & Honesty Policy
+
+- Live customer workspaces start cleanly via URL-first evidence-backed onboarding (`POST /api/onboarding/discover` → `POST /api/onboarding/complete`).
+- Optional fictional demo workspaces (`Harbourline Drainage (Demo)`, `Ledgerly Ops (Demo)`, `Brightside Events (Demo)`) are strictly opt-in (`SIGNAL_SEED_DEMO=true`), disabled in `NODE_ENV=production`, and explicitly tagged `Demo data` (`demo_seed`).
+- Missing third-party BYOK credentials never trigger fabricated responses; API routes return honest `409`/`424 PROVIDER_UNAVAILABLE` responses and unknown metrics remain `null` / `—`.
+- Offline perpetual software licensing (`SIG-PERP-V2-*` Ed25519 signed keys and `SIG-PERP-*` offline keys) operates with zero external license-server phone-home and cleanly separates software usage rights from customer-borne hosting, search-data, and AI inference costs.

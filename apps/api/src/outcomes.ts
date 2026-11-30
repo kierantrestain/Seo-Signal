@@ -59,7 +59,10 @@ export function measureExperimentOutcome(input: {
   const treatmentLift = tr.after.rate - tr.before.rate;
   const controlLift = controlled ? co.after.rate - co.before.rate : 0;
   const netLift = Math.round((treatmentLift - controlLift) * 1000) / 1000;
-  const status = test.status as ExperimentMeasurement['status'];
+  let status = test.status as ExperimentMeasurement['status'];
+  if (controlled && status === 'significant_gain' && netLift <= 0) {
+    status = 'inconclusive';
+  }
   return {
     treatmentBefore: { trials: tr.before.trials, rate: tr.before.rate },
     treatmentAfter: { trials: tr.after.trials, rate: tr.after.rate },

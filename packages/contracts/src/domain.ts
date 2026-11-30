@@ -5,7 +5,8 @@ import { z } from 'zod';
  * so users and agents never confuse demo seeds or simulated forecasts with live observations.
  */
 export const DataOriginSchema = z.enum([
-  'live_observed', // collected by SIGNAL from a live source
+  'live_observed', // collected directly by SIGNAL from a live source or API
+  'provider_estimate', // third-party provider estimate / SERP proxy metric, distinct from direct first-party measurement
   'imported', // supplied by a user or file; not independently observed by SIGNAL
   'derived', // generated deterministically by SIGNAL from cited evidence (e.g. seed keywords); carries no metrics
   'simulated', // modelled, never an observation

@@ -81,7 +81,11 @@ export function OverviewSection({
 
   const hasDemoRows =
     data.project.dataOrigin === 'demo_seed' ||
-    data.observations.some((o) => o.dataOrigin === 'demo_seed');
+    data.observations.some((o) => o.dataOrigin === 'demo_seed') ||
+    data.keywords.some((k) => k.dataOrigin === 'demo_seed') ||
+    data.audits.some((a) => a.dataOrigin === 'demo_seed') ||
+    data.opportunities.some((o) => o.dataOrigin === 'demo_seed') ||
+    data.revenueEvents.some((r) => r.dataOrigin === 'demo_seed');
 
   const budgetPct = Math.min(
     100,
@@ -131,7 +135,7 @@ export function OverviewSection({
 
       {notice && <Banner status="info" title="Workspace update" description={notice} />}
 
-      <Grid columns={4} gap={4}>
+      <Grid columns={{ minWidth: 210, max: 4 }} gap={4}>
         <StatMetric
           label="AI citation rate"
           value={`${rangeCitationPct}%`}
@@ -154,7 +158,7 @@ export function OverviewSection({
         />
       </Grid>
 
-      <Grid columns={2} gap={5}>
+      <Grid columns={{ minWidth: 280, max: 2 }} gap={5}>
         <EngineVisibilityChart data={data.visibilitySummary.byEngine} />
 
         <Card padding={5}>
@@ -225,7 +229,7 @@ export function OverviewSection({
         </Card>
       </Grid>
 
-      <Grid columns={2} gap={5}>
+      <Grid columns={{ minWidth: 280, max: 2 }} gap={5}>
         <KnowledgeGraphPanel graph={data.knowledgeGraph} />
 
         <Card padding={4}>
@@ -242,7 +246,7 @@ export function OverviewSection({
               <Button label="Open automation" variant="ghost" size="sm" onClick={() => onNavigate('automation')} />
             </Stack>
             <Divider />
-            <Grid columns={4} gap={2}>
+            <Grid columns={{ minWidth: 210, max: 4 }} gap={2}>
               <Card padding={3}>
                 <Stack direction="vertical" gap={0.5}>
                   <Text type="supporting" size="xsm" color="secondary">Keywords</Text>
@@ -625,7 +629,7 @@ export function ResearchSection({
 
       {tab === 'keywords' && (
         <Stack direction="vertical" gap={4}>
-          <Grid columns={2} gap={4}>
+          <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
             <Card padding={4}>
               <Stack direction="vertical" gap={3}>
                 <Text type="large" size="base" weight="medium">
@@ -675,7 +679,7 @@ export function ResearchSection({
           </Grid>
 
           {data.keywordClusters.length > 0 && (
-            <Grid columns={3} gap={3}>
+            <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
               {data.keywordClusters.slice(0, 6).map((c) => (
                 <Card key={c.cluster} padding={3}>
                   <Stack direction="vertical" gap={1}>
@@ -807,7 +811,7 @@ export function ResearchSection({
 
           {domainResult ? (
             <Stack direction="vertical" gap={4}>
-              <Grid columns={3} gap={4}>
+              <Grid columns={{ minWidth: 240, max: 3 }} gap={4}>
                 <StatMetric
                   label="Organic keywords"
                   value={domainResult.organicKeywordsCount != null ? domainResult.organicKeywordsCount.toLocaleString('en-GB') : '—'}
@@ -824,7 +828,7 @@ export function ResearchSection({
                   comparison="Discovered by shared SERP keywords"
                 />
               </Grid>
-              <Grid columns={2} gap={4}>
+              <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
                 <Card padding={4}>
                   <Stack direction="vertical" gap={2}>
                     <Text type="large" size="base" weight="medium">Discovered competitors</Text>
@@ -1009,7 +1013,7 @@ export function ResearchSection({
       )}
 
       {tab === 'imports' && (
-        <Grid columns={2} gap={4}>
+        <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
           <Card padding={4}>
             <Stack direction="vertical" gap={3}>
               <Text type="large" size="base" weight="medium">CSV import (Keywords & backlinks)</Text>

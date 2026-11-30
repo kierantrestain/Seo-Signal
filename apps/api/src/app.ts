@@ -70,6 +70,8 @@ import {
 import {
   aggregateAnonymisedBenchmarks,
   buildProjectKnowledgeGraph,
+  buildRolledBackStrategy,
+  detectStrategyRegression,
   diagnoseCitationFailure,
   evaluateFactualFidelity,
   learnFromVerifiedOutcome,
@@ -139,7 +141,18 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       done(httpError(400, 'Malformed JSON body'), undefined);
     }
   });
-  await app.register(helmet, { contentSecurityPolicy: false });
+  await app.register(helmet, {
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        baseUri: ["'self'"],
+        frameAncestors: ["'none'"],
+        objectSrc: ["'none'"],
+      },
+    },
+    frameguard: { action: 'deny' },
+    referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+  });
   await app.register(rateLimit, { max: 300, timeWindow: '1 minute' });
 
   await registerAuth(app, {
@@ -986,7 +999,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
         title: `${c.name} ${body.query}`,
         bodyText: `${c.name} provides guidance on ${body.query} for ${project.market} customers.`,
       })),
-      sourceEvidenceText: body.sourceEvidenceText ?? body.candidateText,
+      sourceEvidenceText: body.sourceEvidenceText ?? '',
     });
 
     let approvalId: string | null = null;
@@ -1001,7 +1014,12 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
         title: `Execute "${trace.selectedStrategy.selected.name}" for "${body.query}"`,
         summary: `Simulated lift ${(trace.simulation.predictedRelativeLift * 100).toFixed(1)}% (dataOrigin=simulated); Factual Fidelity Gate ${trace.factualGate.score}/100.`,
         beforeSnapshot: { baselineText: body.baselineText ?? '' },
-        afterSnapshot: { candidateText: body.candidateText, strategyKey: trace.selectedStrategy.selected.strategyKey },
+        afterSnapshot: {
+          query: body.query,
+          engine: body.engine ?? 'chatgpt',
+          candidateText: body.candidateText,
+          strategyKey: trace.selectedStrategy.selected.strategyKey,
+        },
         status: 'pending_approval',
         requestedBy: `user:${req.tenantCtx.userId}`,
       });
@@ -1050,7 +1068,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
 
     const factualGate = evaluateFactualFidelity({
       candidateText: body.bodyMarkdown,
-      sourceEvidenceText: body.sourceEvidenceText ?? body.bodyMarkdown,
+      sourceEvidenceText: body.sourceEvidenceText ?? '',
       brandName: project.name,
     });
     const brief = generateEvidenceLedBrief({
@@ -1097,6 +1115,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     // Approval is bound to the exact version that was reviewed. Without a configured publishing
     // connector nothing is executed, and the response says so rather than claiming publication.
     let publishResult: { published: false; executionStatus: 'awaiting_connector'; message: string } | null = null;
+    let launchedExperimentId: string | null = null;
     if (body.decision === 'approved' && existing.entityType === 'content_publish') {
       const [doc] = await db
         .select()
@@ -1119,6 +1138,26 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
           message: `Approved version ${doc.version}. Connect WordPress, GitHub or a signed webhook in Integrations to publish it.`,
         };
       }
+    }
+
+    if (body.decision === 'approved' && existing.entityType === 'experiment_launch') {
+      const afterSnap = (existing.afterSnapshot ?? {}) as { query?: string; engine?: string; strategyKey?: string; targetUrl?: string };
+      const [proj] = await db.select().from(projects).where(eq(projects.id, existing.projectId));
+      launchedExperimentId = `exp_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+      await db.insert(experiments).values({
+        id: launchedExperimentId,
+        tenantId: req.tenantCtx.tenantId,
+        projectId: existing.projectId,
+        name: existing.title,
+        strategyKey: afterSnap.strategyKey ?? 'answer_first_pricing_table',
+        hypothesis: existing.title,
+        targetEngine: afterSnap.engine ?? 'chatgpt',
+        targetUrl: afterSnap.targetUrl ?? (proj ? `https://${proj.primaryDomain}/` : 'https://example.invalid/'),
+        treatmentQueries: afterSnap.query ? [afterSnap.query] : [],
+        controlQueries: [],
+        status: 'running',
+        dataOrigin: 'live_observed',
+      });
     }
 
     if (body.decision === 'rolled_back' && existing.entityType === 'content_publish') {
@@ -1150,8 +1189,51 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       .where(eq(approvals.id, approvalId))
       .returning();
 
-    await recordAudit(req.tenantCtx, `approval.${body.decision}`, 'approval', approvalId, { notes: body.notes });
-    return { approval: updated, publishResult };
+    await recordAudit(req.tenantCtx, `approval.${body.decision}`, 'approval', approvalId, {
+      notes: body.notes,
+      ...(launchedExperimentId ? { launchedExperimentId } : {}),
+    });
+    return { approval: updated, publishResult, launchedExperimentId };
+  });
+
+  // Create controlled experiment (with treatment & holdout control queries)
+  app.post('/api/projects/:projectId/experiments', async (req, reply) => {
+    requirePermission(req, 'research:run');
+    const { projectId } = req.params as { projectId: string };
+    const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+    const body = (req.body ?? {}) as {
+      name?: string;
+      strategyKey?: string;
+      hypothesis?: string;
+      targetEngine?: EngineId;
+      targetUrl?: string;
+      treatmentQueries?: string[];
+      controlQueries?: string[];
+    };
+    if (!body.strategyKey?.trim() || !body.hypothesis?.trim() || !Array.isArray(body.treatmentQueries) || body.treatmentQueries.length === 0) {
+      return reply.code(400).send({ error: 'strategyKey, hypothesis, and non-empty treatmentQueries are required' });
+    }
+    const id = `exp_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+    const [created] = await db
+      .insert(experiments)
+      .values({
+        id,
+        tenantId: req.tenantCtx.tenantId,
+        projectId,
+        name: body.name?.trim() || body.hypothesis.trim().slice(0, 80),
+        strategyKey: body.strategyKey.trim(),
+        hypothesis: body.hypothesis.trim(),
+        targetEngine: body.targetEngine ?? 'chatgpt',
+        targetUrl: body.targetUrl?.trim() || `https://${project.primaryDomain}/`,
+        treatmentQueries: body.treatmentQueries.map((q) => q.trim()).filter(Boolean),
+        controlQueries: (body.controlQueries ?? []).map((q) => q.trim()).filter(Boolean),
+        status: 'running',
+        dataOrigin: 'live_observed',
+      })
+      .returning();
+    await recordAudit(req.tenantCtx, 'experiment.created', 'experiment', id, { strategyKey: body.strategyKey });
+    return reply.code(201).send({ experiment: created });
   });
 
   // Stage 9: Measure. Computed by SIGNAL from its own live observations; callers cannot supply a lift.
@@ -1197,7 +1279,7 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     return { experimentId, measurement };
   });
 
-  // Stage 10: Learn. Only from a measured experiment linked to this strategy, and only once.
+  // Stage 10: Learn. Preserves versioned history for rollback and enforces regression guardrails.
   app.post('/api/strategies/:strategyId/learn', async (req, reply) => {
     requirePermission(req, 'content:approve');
     const { strategyId } = req.params as { strategyId: string };
@@ -1219,18 +1301,128 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
       return reply.code(409).send({ error: 'Not enough live observations before and after the change to learn from', measurement });
     }
 
-    const next = learnFromVerifiedOutcome(
-      { ...row, status: row.status as StrategyRecord['status'], expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null },
-      { verifiedLiveLift: measurement.netLift, actualCostCents: measurement.observationCostCents, succeeded: measurement.succeeded },
-    );
+    const currentRecord: StrategyRecord = {
+      ...row,
+      status: row.status as StrategyRecord['status'],
+      expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null,
+    };
+    const regression = detectStrategyRegression(currentRecord, {
+      verifiedLiveLift: measurement.netLift,
+      status: measurement.status === 'inconclusive' ? 'no_effect' : measurement.status,
+    });
+    const next = learnFromVerifiedOutcome(currentRecord, {
+      verifiedLiveLift: measurement.netLift,
+      actualCostCents: measurement.observationCostCents,
+      succeeded: measurement.succeeded,
+    });
+
+    // Archive prior version snapshot (superseded) so rollback can always restore previous verified weights
+    const snapshotId = `strat_v${row.version}_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
+    await db.insert(strategyMemory).values({
+      id: snapshotId,
+      tenantId: row.tenantId,
+      strategyKey: row.strategyKey,
+      name: row.name,
+      description: row.description,
+      applicableEngines: row.applicableEngines,
+      applicableIntents: row.applicableIntents,
+      limitations: row.limitations,
+      version: row.version,
+      status: 'superseded',
+      successes: row.successes,
+      failures: row.failures,
+      avgLift: row.avgLift,
+      avgCostCents: row.avgCostCents,
+      confidence: row.confidence,
+      expiresAt: row.expiresAt,
+      updatedAt: row.updatedAt,
+    });
+
     const [updated] = await db
       .update(strategyMemory)
-      .set({ version: next.version, successes: next.successes, failures: next.failures, avgLift: next.avgLift, avgCostCents: next.avgCostCents, confidence: next.confidence, updatedAt: new Date() })
+      .set({
+        version: next.version,
+        status: regression.shouldRollback ? 'rolled_back' : 'active',
+        successes: next.successes,
+        failures: next.failures,
+        avgLift: next.avgLift,
+        avgCostCents: next.avgCostCents,
+        confidence: next.confidence,
+        updatedAt: new Date(),
+      })
       .where(eq(strategyMemory.id, strategyId))
       .returning();
-    await db.update(experiments).set({ status: 'learned' }).where(eq(experiments.id, exp.id));
-    await recordAudit(req.tenantCtx, 'strategy.learned', 'strategy_memory', strategyId, { experimentId: exp.id, netLift: measurement.netLift, status: measurement.status });
-    return { strategy: updated, measurement };
+    await db.update(experiments).set({ status: regression.shouldRollback ? 'rolled_back' : 'learned' }).where(eq(experiments.id, exp.id));
+    await recordAudit(req.tenantCtx, 'strategy.learned', 'strategy_memory', strategyId, {
+      experimentId: exp.id,
+      netLift: measurement.netLift,
+      status: measurement.status,
+      regressionBlocked: regression.shouldRollback,
+      snapshotId,
+    });
+    return { strategy: updated, measurement, regression, previousSnapshotId: snapshotId };
+  });
+
+  // Reversible Strategy Rollback: restores prior superseded verified snapshot with full audit trail
+  app.post('/api/strategies/:strategyId/rollback', async (req, reply) => {
+    requirePermission(req, 'content:approve');
+    const { strategyId } = req.params as { strategyId: string };
+    const [current] = await db
+      .select()
+      .from(strategyMemory)
+      .where(and(eq(strategyMemory.id, strategyId), eq(strategyMemory.tenantId, req.tenantCtx.tenantId)));
+    if (!current) return reply.code(404).send({ error: 'Strategy not found' });
+
+    const priorSnapshots = await db
+      .select()
+      .from(strategyMemory)
+      .where(
+        and(
+          eq(strategyMemory.tenantId, req.tenantCtx.tenantId),
+          eq(strategyMemory.strategyKey, current.strategyKey),
+          eq(strategyMemory.status, 'superseded'),
+        ),
+      )
+      .orderBy(desc(strategyMemory.version))
+      .limit(1);
+
+    const prior = priorSnapshots[0];
+    if (!prior) {
+      return reply.code(409).send({ error: 'No previous superseded strategy version exists to roll back to' });
+    }
+
+    const rolled = buildRolledBackStrategy(
+      { ...current, status: current.status as StrategyRecord['status'], expiresAt: current.expiresAt ? current.expiresAt.toISOString() : null },
+      {
+        successes: prior.successes,
+        failures: prior.failures,
+        avgLift: prior.avgLift,
+        avgCostCents: prior.avgCostCents,
+        confidence: prior.confidence,
+      },
+    );
+
+    const [updated] = await db
+      .update(strategyMemory)
+      .set({
+        version: rolled.version,
+        status: 'active',
+        successes: rolled.successes,
+        failures: rolled.failures,
+        avgLift: rolled.avgLift,
+        avgCostCents: rolled.avgCostCents,
+        confidence: rolled.confidence,
+        updatedAt: new Date(),
+      })
+      .where(eq(strategyMemory.id, strategyId))
+      .returning();
+
+    await recordAudit(req.tenantCtx, 'strategy.rolled_back', 'strategy_memory', strategyId, {
+      restoredFromVersion: prior.version,
+      restoredFromId: prior.id,
+      newVersion: rolled.version,
+    });
+    return { strategy: updated, restoredFromVersion: prior.version };
   });
 
   app.get('/api/benchmarks/network', async (req) => {
@@ -1417,7 +1609,53 @@ export async function buildApiServer(options: ApiServerOptions): Promise<Fastify
     return { secrets: rows };
   });
 
-  // 12. Tenant Backup & Restore
+  // 12. Tenant Backup, Restore, Offline License Activation & Erasure
+  app.post('/api/admin/license', async (req, reply) => {
+    requirePermission(req, 'tenant:admin');
+    const body = (req.body ?? {}) as { licenseKey?: string };
+    const key = body.licenseKey?.trim() ?? '';
+    if (!key) return reply.code(400).send({ error: 'licenseKey is required' });
+    const evaluated = evaluateLicense(null, key);
+    if (!evaluated.valid) {
+      return reply.code(400).send({ error: evaluated.reason ?? 'Invalid perpetual license key', license: evaluated });
+    }
+    const [updated] = await db
+      .update(tenants)
+      .set({ licenseKey: key, licenseTier: evaluated.tier })
+      .where(eq(tenants.id, req.tenantCtx.tenantId))
+      .returning();
+    await recordAudit(req.tenantCtx, 'tenant.license_activated', 'tenant', req.tenantCtx.tenantId, {
+      tier: evaluated.tier,
+      verificationMode: evaluated.verificationMode,
+    });
+    return { tenant: updated, license: evaluated };
+  });
+
+  app.delete('/api/projects/:projectId', async (req, reply) => {
+    requirePermission(req, 'projects:manage');
+    const { projectId } = req.params as { projectId: string };
+    const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+    await db
+      .delete(projects)
+      .where(and(eq(projects.id, projectId), eq(projects.tenantId, req.tenantCtx.tenantId)));
+    await recordAudit(req.tenantCtx, 'project.deleted', 'project', projectId, { primaryDomain: project.primaryDomain });
+    return { deleted: true, projectId };
+  });
+
+  app.delete('/api/admin/tenant', async (req, reply) => {
+    requirePermission(req, 'tenant:admin');
+    const body = (req.body ?? {}) as { confirmTenantId?: string };
+    if (body.confirmTenantId !== req.tenantCtx.tenantId) {
+      return reply.code(400).send({
+        error: 'Explicit confirmation required: pass { "confirmTenantId": "<current tenant id>" } to erase this workspace and all tenant-scoped data.',
+      });
+    }
+    const tenantId = req.tenantCtx.tenantId;
+    await db.delete(tenants).where(eq(tenants.id, tenantId));
+    return { erased: true, tenantId };
+  });
+
   app.get('/api/admin/backup', async (req) => {
     requirePermission(req, 'tenant:admin');
     const bundle = await exportTenantBackup(db, req.tenantCtx.tenantId);

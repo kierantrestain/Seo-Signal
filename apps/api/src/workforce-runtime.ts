@@ -16,6 +16,7 @@ import {
   projects,
   rankSnapshots,
   revenueEvents,
+  tenants,
   visibilityObservations,
   type SignalDb,
 } from '@signal/db';
@@ -28,7 +29,7 @@ import {
   type TenantContext,
   type VisibilityObservation,
 } from '@signal/contracts';
-import { computeContentGaps } from '@signal/search-infra';
+import { classifyKeywordIntent, computeContentGaps } from '@signal/search-infra';
 import {
   diagnoseCitationFailure,
   evaluateFactualFidelity,
@@ -218,7 +219,7 @@ export async function generateSubstantiveContentDraft(params: {
     brandName: project.name,
     targetQuery: query,
     targetUrl: url,
-    intent: 'commercial',
+    intent: classifyKeywordIntent(query, project.brandAliases),
     competitorDomains: displacing,
   });
 
@@ -647,18 +648,20 @@ export async function executeWorkforceOrchestration(params: {
     }
 
     if (activeSpecialist === 'market_researcher' || activeSpecialist === 'performance_auditor') {
-      const [obsRows, blRows, revRows, expRows, auditRows, oppRows] = await Promise.all([
+      const [obsRows, blRows, revRows, expRows, auditRows, oppRows, tenantRows, latestCrawls] = await Promise.all([
         db.select().from(visibilityObservations).where(and(eq(visibilityObservations.tenantId, ctx.tenantId), eq(visibilityObservations.projectId, projectId))),
         db.select().from(backlinks).where(and(eq(backlinks.tenantId, ctx.tenantId), eq(backlinks.projectId, projectId))),
         db.select().from(revenueEvents).where(and(eq(revenueEvents.tenantId, ctx.tenantId), eq(revenueEvents.projectId, projectId))),
         db.select().from(experiments).where(and(eq(experiments.tenantId, ctx.tenantId), eq(experiments.projectId, projectId))),
         db.select().from(pageAudits).where(and(eq(pageAudits.tenantId, ctx.tenantId), eq(pageAudits.projectId, projectId))),
         db.select().from(opportunities).where(and(eq(opportunities.tenantId, ctx.tenantId), eq(opportunities.projectId, projectId))).orderBy(desc(opportunities.priorityScore)),
+        db.select().from(tenants).where(eq(tenants.id, ctx.tenantId)),
+        db.select().from(crawlRuns).where(and(eq(crawlRuns.tenantId, ctx.tenantId), eq(crawlRuns.projectId, projectId))).orderBy(desc(crawlRuns.startedAt)).limit(1),
       ]);
       const revTotal = revRows.reduce((s, r) => s + r.valueCents, 0);
       const citedCount = obsRows.filter((o) => o.cited).length;
       const reportHtml = buildWhiteLabelHtmlReport({
-        brand: null,
+        brand: tenantRows[0]?.whiteLabelBrand ?? null,
         projectName: project.name,
         primaryDomain: project.primaryDomain,
         market: project.market,
@@ -672,7 +675,7 @@ export async function executeWorkforceOrchestration(params: {
           monthlySpendCents: project.monthlySpendCents,
         },
         topOpportunities: oppRows.slice(0, 8),
-        groupedIssues: [],
+        groupedIssues: ((latestCrawls[0]?.groupedIssues as Array<{ code: string; severity: string; affectedCount: number; recommendation: string }>) ?? []).slice(0, 12),
       });
       const repId = `rep_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
       await db.insert(generatedReports).values({

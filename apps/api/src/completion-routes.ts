@@ -34,6 +34,7 @@ import { BudgetExceededError, type DurableJobQueue } from '@signal/jobs';
 import {
   analyzeServerLogs,
   auditHtmlDocument,
+  classifyKeywordIntent,
   computeContentGaps,
   crawlLiveUrl,
   DataForSeoClient,
@@ -100,6 +101,7 @@ const ALL_INTEGRATIONS = [
   { provider: 'wordpress', name: 'WordPress REST Publishing', category: 'publishing', keyName: 'api_key', howTo: 'Store "username:application_password" for verified WordPress publish & rollback.' },
   { provider: 'github', name: 'GitHub Pull Request Publishing', category: 'publishing', keyName: 'api_key', howTo: 'Store a fine-grained GitHub PAT with contents & pull_requests write access.' },
   { provider: 'webhook', name: 'Authenticated CMS Webhook', category: 'publishing', keyName: 'signing_secret', howTo: 'Store a shared HMAC-SHA256 signing secret for verified CMS webhook publishing.' },
+  { provider: 'ovelio', name: 'OVELIO Revenue Attribution', category: 'first_party', keyName: 'webhook_secret', howTo: 'Store an HMAC-SHA256 webhook secret (or rotate per-project in Reports → OVELIO) for signed revenue attribution.' },
 ] as const;
 
 const METERED_COSTS = {
@@ -547,21 +549,69 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
       if (body?.provider === 'gsc') {
         const token = (await resolveSecretValue(req.tenantCtx.tenantId, 'gsc', 'oauth_token')) ?? (await resolveSecretValue(req.tenantCtx.tenantId, 'gsc', 'api_key'));
         const rows = await fetchGoogleSearchConsoleQueries({ accessToken: token, siteUrl, startDate, endDate, fetchImpl });
-        return { provider: 'gsc', rows };
+        let persisted = 0;
+        for (const r of rows.slice(0, 100)) {
+          if (!r.query?.trim()) continue;
+          await db
+            .insert(keywords)
+            .values({
+              id: `kw_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+              tenantId: req.tenantCtx.tenantId,
+              projectId,
+              term: r.query.trim(),
+              intent: classifyKeywordIntent(r.query.trim(), project.brandAliases),
+              cluster: r.query.trim().split(/\s+/).slice(0, 2).join(' ').toLowerCase(),
+              monthlyVolume: null,
+              difficulty: null,
+              currentRank: r.position ? Math.round(r.position) : null,
+              targetUrl: r.page || null,
+              aiOverviewPresent: false,
+              dataOrigin: 'live_observed',
+            })
+            .onConflictDoNothing();
+          persisted += 1;
+        }
+        await recordAudit(req.tenantCtx, 'integration.sync_gsc', 'project', projectId, { rows: rows.length, persisted });
+        return { provider: 'gsc', rows, persisted };
       }
       if (body?.provider === 'ga4') {
         const token = (await resolveSecretValue(req.tenantCtx.tenantId, 'ga4', 'oauth_token')) ?? (await resolveSecretValue(req.tenantCtx.tenantId, 'ga4', 'api_key'));
         const rows = await fetchGa4SearchTraffic({ accessToken: token, propertyId: body.propertyId ?? '', startDate, endDate, fetchImpl });
+        await recordAudit(req.tenantCtx, 'integration.sync_ga4', 'project', projectId, { rows: rows.length });
         return { provider: 'ga4', rows };
       }
       if (body?.provider === 'bing_webmaster') {
         const apiKey = await resolveSecretValue(req.tenantCtx.tenantId, 'bing_webmaster', 'api_key');
         const rows = await fetchBingWebmasterQueries({ apiKey, siteUrl, fetchImpl });
-        return { provider: 'bing_webmaster', rows };
+        let persisted = 0;
+        for (const r of rows.slice(0, 100)) {
+          if (!r.query?.trim()) continue;
+          await db
+            .insert(keywords)
+            .values({
+              id: `kw_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+              tenantId: req.tenantCtx.tenantId,
+              projectId,
+              term: r.query.trim(),
+              intent: classifyKeywordIntent(r.query.trim(), project.brandAliases),
+              cluster: r.query.trim().split(/\s+/).slice(0, 2).join(' ').toLowerCase(),
+              monthlyVolume: null,
+              difficulty: null,
+              currentRank: r.avgImpressionPosition ? Math.round(r.avgImpressionPosition) : null,
+              targetUrl: null,
+              aiOverviewPresent: false,
+              dataOrigin: 'live_observed',
+            })
+            .onConflictDoNothing();
+          persisted += 1;
+        }
+        await recordAudit(req.tenantCtx, 'integration.sync_bing_webmaster', 'project', projectId, { rows: rows.length, persisted });
+        return { provider: 'bing_webmaster', rows, persisted };
       }
       if (body?.provider === 'gbp') {
         const token = (await resolveSecretValue(req.tenantCtx.tenantId, 'gbp', 'oauth_token')) ?? (await resolveSecretValue(req.tenantCtx.tenantId, 'gbp', 'api_key'));
         const metrics = await fetchGoogleBusinessProfileMetrics({ accessToken: token, locationId: body.locationId ?? '', fetchImpl });
+        await recordAudit(req.tenantCtx, 'integration.sync_gbp', 'project', projectId, { locationId: body.locationId ?? '', searchImpressions: metrics.searchImpressions });
         return { provider: 'gbp', metrics };
       }
       return reply.code(400).send({ error: 'provider must be gsc, ga4, bing_webmaster, or gbp' });
@@ -607,7 +657,12 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     if (!project) return reply.code(404).send({ error: 'Project not found' });
 
     const body = req.body as { seedUrl?: string; maxPages?: number };
-    const seedUrl = assertSafeOutboundUrl(body?.seedUrl?.trim() || `https://${project.primaryDomain}/`);
+    let seedUrl: string;
+    try {
+      seedUrl = assertSafeOutboundUrl(body?.seedUrl?.trim() || `https://${project.primaryDomain}/`);
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : 'Invalid crawl URL' });
+    }
     const maxPages = Math.max(1, Math.min(25, Number(body?.maxPages ?? 12)));
 
     // Load previous content hashes for incremental change detection
@@ -972,11 +1027,15 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     if (!body?.kind || !['wordpress', 'github_pr', 'webhook'].includes(body.kind) || !body?.name?.trim()) {
       return reply.code(400).send({ error: 'kind (wordpress|github_pr|webhook) and name are required' });
     }
-    if (body.kind === 'wordpress' && body.config?.siteUrl) {
-      assertSafeOutboundUrl(String(body.config.siteUrl));
-    }
-    if (body.kind === 'webhook' && body.config?.endpointUrl) {
-      assertSafeOutboundUrl(String(body.config.endpointUrl));
+    try {
+      if (body.kind === 'wordpress' && body.config?.siteUrl) {
+        assertSafeOutboundUrl(String(body.config.siteUrl));
+      }
+      if (body.kind === 'webhook' && body.config?.endpointUrl) {
+        assertSafeOutboundUrl(String(body.config.endpointUrl));
+      }
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : 'Invalid connector URL' });
     }
 
     const [created] = await db
@@ -992,6 +1051,70 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
       .returning();
     await recordAudit(req.tenantCtx, 'connector.created', 'publish_connector', created!.id, { kind: body.kind });
     return reply.code(201).send({ connector: created });
+  });
+
+  app.patch('/api/projects/:projectId/connectors/:connectorId', async (req, reply) => {
+    requirePermission(req, 'integrations:manage');
+    const { projectId, connectorId } = req.params as { projectId: string; connectorId: string };
+    const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+    const [existing] = await db
+      .select()
+      .from(publishConnectors)
+      .where(
+        and(
+          eq(publishConnectors.id, connectorId),
+          eq(publishConnectors.tenantId, req.tenantCtx.tenantId),
+          eq(publishConnectors.projectId, projectId),
+        ),
+      );
+    if (!existing) return reply.code(404).send({ error: 'Connector not found' });
+    const body = (req.body ?? {}) as { name?: string; enabled?: boolean; status?: 'active' | 'disabled'; config?: Record<string, unknown> };
+    try {
+      if (existing.kind === 'wordpress' && body.config?.siteUrl) assertSafeOutboundUrl(String(body.config.siteUrl));
+      if (existing.kind === 'webhook' && body.config?.endpointUrl) assertSafeOutboundUrl(String(body.config.endpointUrl));
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : 'Invalid connector URL' });
+    }
+    const nextEnabled =
+      typeof body.enabled === 'boolean'
+        ? body.enabled
+        : body.status === 'active'
+          ? true
+          : body.status === 'disabled'
+            ? false
+            : undefined;
+    const [updated] = await db
+      .update(publishConnectors)
+      .set({
+        ...(body.name?.trim() ? { name: body.name.trim() } : {}),
+        ...(typeof nextEnabled === 'boolean' ? { enabled: nextEnabled } : {}),
+        ...(body.config ? { config: { ...(existing.config as Record<string, unknown>), ...body.config } } : {}),
+      })
+      .where(eq(publishConnectors.id, connectorId))
+      .returning();
+    await recordAudit(req.tenantCtx, 'connector.updated', 'publish_connector', connectorId, { enabled: updated?.enabled });
+    return { connector: updated };
+  });
+
+  app.delete('/api/projects/:projectId/connectors/:connectorId', async (req, reply) => {
+    requirePermission(req, 'integrations:manage');
+    const { projectId, connectorId } = req.params as { projectId: string; connectorId: string };
+    const project = await getScopedProject(req.tenantCtx.tenantId, projectId);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+    const deleted = await db
+      .delete(publishConnectors)
+      .where(
+        and(
+          eq(publishConnectors.id, connectorId),
+          eq(publishConnectors.tenantId, req.tenantCtx.tenantId),
+          eq(publishConnectors.projectId, projectId),
+        ),
+      )
+      .returning();
+    if (!deleted[0]) return reply.code(404).send({ error: 'Connector not found' });
+    await recordAudit(req.tenantCtx, 'connector.deleted', 'publish_connector', connectorId);
+    return { deleted: true, connectorId };
   });
 
   app.post('/api/approvals/:approvalId/publish', async (req, reply) => {
@@ -1189,8 +1312,57 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
       .set({ status: 'cancelled', finishedAt: new Date() })
       .where(eq(automationTasks.id, taskId))
       .returning();
-    await recordAudit(req.tenantCtx, 'automation.task_cancelled', 'automation_task', taskId);
+    if (existing.approvalId) {
+      await db
+        .update(approvals)
+        .set({ status: 'rejected', decisionNotes: 'Cancelled with parent automation task', decidedAt: new Date() })
+        .where(
+          and(
+            eq(approvals.id, existing.approvalId),
+            eq(approvals.tenantId, req.tenantCtx.tenantId),
+            eq(approvals.status, 'pending_approval'),
+          ),
+        );
+    }
+    await recordAudit(req.tenantCtx, 'automation.task_cancelled', 'automation_task', taskId, {
+      cancelledApprovalId: existing.approvalId ?? null,
+    });
     return { task: updated };
+  });
+
+  app.post('/api/automation/tasks/:taskId/retry', async (req, reply) => {
+    requirePermission(req, 'research:run');
+    const { taskId } = req.params as { taskId: string };
+    const [existing] = await db
+      .select()
+      .from(automationTasks)
+      .where(and(eq(automationTasks.id, taskId), eq(automationTasks.tenantId, req.tenantCtx.tenantId)));
+    if (!existing) return reply.code(404).send({ error: 'Automation task not found' });
+    const project = await getScopedProject(req.tenantCtx.tenantId, existing.projectId);
+    if (!project) return reply.code(404).send({ error: 'Project not found' });
+
+    const result = await executeWorkforceOrchestration({
+      db,
+      ctx: req.tenantCtx,
+      projectId: existing.projectId,
+      agentId: existing.agentId as SpecialistAgentId,
+      title: `Retry: ${existing.title}`,
+      prompt: existing.prompt,
+    });
+    await recordAudit(req.tenantCtx, 'automation.task_retried', 'automation_task', result.task.id, {
+      retriedFromTaskId: taskId,
+    });
+    return reply.code(201).send({
+      retriedFromTaskId: taskId,
+      task: result.task,
+      execution: {
+        status: result.status,
+        summary: result.summary,
+        steps: result.steps,
+        evidence: result.evidence,
+        artifacts: result.artifacts,
+      },
+    });
   });
 
   app.get('/api/intelligence/adaptive-benchmark', async (req) => {
@@ -1355,11 +1527,17 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     requirePermission(req, 'research:run');
     const body = req.body as { url?: string; prospectName?: string; html?: string };
     if (!body?.url?.trim()) return reply.code(400).send({ error: 'url is required' });
-    const safeUrl = assertSafeOutboundUrl(body.url.trim());
+    let safeUrl: string;
+    try {
+      safeUrl = assertSafeOutboundUrl(body.url.trim());
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : 'Invalid prospect URL' });
+    }
     const [tenantRow] = await db.select().from(tenants).where(eq(tenants.id, req.tenantCtx.tenantId));
 
+    const auditOrigin = body.html ? 'imported' : 'live_observed';
     const audit = body.html
-      ? auditHtmlDocument({ url: safeUrl, statusCode: 200, html: body.html, responseTimeMs: 110, dataOrigin: 'live_observed' })
+      ? auditHtmlDocument({ url: safeUrl, statusCode: 200, html: body.html, responseTimeMs: 110, dataOrigin: 'imported' })
       : await crawlLiveUrl(safeUrl);
 
     const html = buildWhiteLabelHtmlReport({
@@ -1382,7 +1560,7 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
         category: d.category,
         proposedSolution: d.recommendation,
         successCriteria: `Resolve ${d.code} on ${safeUrl}`,
-        dataOrigin: 'live_observed',
+        dataOrigin: auditOrigin,
       })),
       groupedIssues: audit.defects.map((d) => ({
         code: d.code,
@@ -1424,6 +1602,10 @@ export function registerCompletionRoutes(app: FastifyInstance, deps: CompletionR
     const body = req.body as { projectId?: string; section?: string; name?: string; filters?: Record<string, unknown> };
     if (!body?.section?.trim() || !body?.name?.trim()) {
       return reply.code(400).send({ error: 'section and name are required' });
+    }
+    if (body.projectId) {
+      const scoped = await getScopedProject(req.tenantCtx.tenantId, body.projectId);
+      if (!scoped) return reply.code(404).send({ error: 'Project not found' });
     }
     const [created] = await db
       .insert(savedViews)

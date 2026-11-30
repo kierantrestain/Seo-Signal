@@ -18,14 +18,14 @@ async function main() {
     pglitePath: process.env.SIGNAL_PGLITE_PATH ?? '.signal-data/pglite',
   });
   // The MCP server acts with exactly one tenant-bound API token (create one in Settings → API tokens).
-  // Tool arguments can never select another tenant.
+  // Verified at boot AND re-checked live on every tool call so revocations and role changes apply immediately.
   const token = process.env.SIGNAL_API_TOKEN;
   if (!token) throw new Error('SIGNAL_API_TOKEN is required (a tenant-bound SIGNAL API token)');
-  const ctx = await resolveApiToken(dbHandle.db, token);
-  if (!ctx) throw new Error('SIGNAL_API_TOKEN is invalid, expired or revoked');
+  const bootCtx = await resolveApiToken(dbHandle.db, token);
+  if (!bootCtx) throw new Error('SIGNAL_API_TOKEN is invalid, expired or revoked');
 
   const server = new Server(
-    { name: 'signal-search-intelligence', version: '1.1.0' },
+    { name: 'signal-search-intelligence', version: '1.0.0' },
     { capabilities: { tools: {} } },
   );
 
@@ -118,6 +118,9 @@ async function main() {
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const ctx = await resolveApiToken(dbHandle.db, token);
+    if (!ctx) throw new Error('UNAUTHENTICATED: SIGNAL_API_TOKEN has been revoked, expired, or membership removed');
+
     const { name, arguments: args = {} } = request.params;
     const a = args as Record<string, unknown>;
 
@@ -149,6 +152,7 @@ async function main() {
     }
 
     if (name === 'signal_audit_html') {
+      if (!hasPermission(ctx.role, 'research:run')) throw new Error('FORBIDDEN');
       const result = auditHtmlDocument({
         url: String(a.url),
         html: String(a.html),
@@ -159,6 +163,7 @@ async function main() {
     }
 
     if (name === 'signal_analyze_ai_response') {
+      if (!hasPermission(ctx.role, 'workspace:read')) throw new Error('FORBIDDEN');
       const text = String(a.text);
       const brandName = String(a.brandName);
       const brandDomain = String(a.brandDomain);
@@ -169,6 +174,7 @@ async function main() {
     }
 
     if (name === 'signal_simulate_and_validate') {
+      if (!hasPermission(ctx.role, 'research:run')) throw new Error('FORBIDDEN');
       const simulation = simulateContentIntervention({
         query: String(a.query),
         baselineBrandDoc: {
@@ -196,11 +202,13 @@ async function main() {
     }
 
     if (name === 'signal_analyze_crawler_logs') {
+      if (!hasPermission(ctx.role, 'research:run')) throw new Error('FORBIDDEN');
       const summary = analyzeServerLogs(String(a.rawLogs));
       return { content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }] };
     }
 
     if (name === 'signal_run_adaptive_benchmark') {
+      if (!hasPermission(ctx.role, 'research:run')) throw new Error('FORBIDDEN');
       const report = runAdaptiveVsFixedBenchmark(Math.min(200, Math.max(12, Number(a.rounds ?? 48))));
       return { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] };
     }

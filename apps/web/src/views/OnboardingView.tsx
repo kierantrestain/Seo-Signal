@@ -155,7 +155,7 @@ export function OnboardingView({ onCreated, onCancel }: { onCreated: (projectId:
         <Card padding={5}>
           <Stack direction="vertical" gap={3}>
             <TextInput label="Website address" type="url" placeholder="yourcompany.com" value={url} onChange={setUrl} isRequired />
-            <Grid columns={2} gap={3}>
+            <Grid columns={{ minWidth: 240, max: 2 }} gap={3}>
               <Selector label="Primary market" value={market} onChange={(v) => v && setMarket(v)} options={MARKETS.map((m) => ({ value: m.value, label: m.label }))} />
               <Selector label="Business objective" value={objective} onChange={(v) => v && setObjective(v)} options={OBJECTIVES} />
             </Grid>
@@ -196,11 +196,21 @@ export function OnboardingView({ onCreated, onCancel }: { onCreated: (projectId:
               </Text>
             </Stack>
           </Card>
-          <Grid columns={2} gap={3}>
+          <Grid columns={{ minWidth: 300, max: 2 }} gap={3}>
             <Card padding={5}>
               <Stack direction="vertical" gap={3}>
                 {checklist('Products and services', discovery.offerings, offerings, setOfferings) ?? <Text color="secondary">No products or services were identifiable from the homepage.</Text>}
-                {checklist('Audiences', discovery.audiences, audiences, setAudiences)}
+                {checklist(
+                  'Audiences',
+                  [
+                    ...discovery.audiences.map((a) => ({ value: a.value, source: evidenceLine(a) })),
+                    ...Object.keys(audiences)
+                      .filter((a) => !discovery.audiences.some((d) => d.value === a))
+                      .map((value) => ({ value, source: 'Added by you' })),
+                  ],
+                  audiences,
+                  setAudiences,
+                )}
                 <Stack direction="horizontal" gap={2} align="end">
                   <TextInput label="Add an audience" value={extraAudience} onChange={setExtraAudience} placeholder="e.g. independent filmmakers" />
                   <Button label="Add" variant="secondary" isDisabled={!extraAudience.trim()} onClick={() => { setAudiences({ ...audiences, [extraAudience.trim()]: true }); setExtraAudience(''); }} />
@@ -210,10 +220,18 @@ export function OnboardingView({ onCreated, onCancel }: { onCreated: (projectId:
             <Card padding={5}>
               <Stack direction="vertical" gap={3}>
                 {checklist('Competitors', discovery.competitorCandidates, competitors, setCompetitors) ?? <Text color="secondary">No competitors are named on your site.</Text>}
-                {manualCompetitors.map((c) => (
-                  <Text key={c.name} type="supporting">{c.name}{c.domain ? ` · ${c.domain}` : ''} (added by you)</Text>
+                {manualCompetitors.map((c, idx) => (
+                  <Stack key={`${c.name}-${idx}`} direction="horizontal" justify="between" align="center" gap={2}>
+                    <Text type="supporting">{c.name}{c.domain ? ` · ${c.domain}` : ''} (added by you)</Text>
+                    <Button
+                      label="Remove"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setManualCompetitors(manualCompetitors.filter((_, i) => i !== idx))}
+                    />
+                  </Stack>
                 ))}
-                <Grid columns={2} gap={2}>
+                <Grid columns={{ minWidth: 160, max: 2 }} gap={2}>
                   <TextInput label="Competitor name" value={newCompetitor.name} onChange={(v) => setNewCompetitor({ ...newCompetitor, name: v })} />
                   <TextInput label="Website" isOptional value={newCompetitor.domain} onChange={(v) => setNewCompetitor({ ...newCompetitor, domain: v })} />
                 </Grid>
@@ -223,7 +241,7 @@ export function OnboardingView({ onCreated, onCancel }: { onCreated: (projectId:
               </Stack>
             </Card>
           </Grid>
-          <Grid columns={2} gap={3}>
+          <Grid columns={{ minWidth: 300, max: 2 }} gap={3}>
             <Card padding={5}>
               {checklist('Starter keywords', discovery.seedKeywords.map((k) => ({ value: k.term, source: k.source })), keywords, setKeywords, 'Volumes and difficulty appear once a data provider is connected or you import them.') ?? <Text color="secondary">No starter keywords could be derived. Add keywords later in Research.</Text>}
             </Card>

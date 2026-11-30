@@ -20,52 +20,77 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: runtime
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
     environment:
+      NODE_ENV: production
       PORT: "4000"
       HOST: "0.0.0.0"
       DATABASE_URL: postgres://signal:${POSTGRES_PASSWORD}@postgres:5432/signal
       SIGNAL_MASTER_KEY: ${SIGNAL_MASTER_KEY:?Set SIGNAL_MASTER_KEY (openssl rand -base64 48)}
       SIGNAL_BOOTSTRAP_TOKEN: ${SIGNAL_BOOTSTRAP_TOKEN:?Set SIGNAL_BOOTSTRAP_TOKEN to claim the first owner account}
       SIGNAL_ALLOWED_ORIGINS: ${SIGNAL_ALLOWED_ORIGINS:-}
+      SIGNAL_LICENSE_PUBLIC_KEY: ${SIGNAL_LICENSE_PUBLIC_KEY:-}
+      CRON_SECRET: ${CRON_SECRET:-}
     ports:
       - "127.0.0.1:4000:4000" # put a TLS reverse proxy in front for remote access
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   # Persistent worker: schedules, crawling and monitoring. Scale with `--scale worker=N`.
   worker:
     build:
       context: .
       dockerfile: Dockerfile
+      target: runtime
     restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
+      api:
+        condition: service_healthy
     environment:
+      NODE_ENV: production
       DATABASE_URL: postgres://signal:${POSTGRES_PASSWORD}@postgres:5432/signal
       SIGNAL_MASTER_KEY: ${SIGNAL_MASTER_KEY:?Set SIGNAL_MASTER_KEY}
     command: ["node", "apps/api/dist/worker.mjs"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.exit(0)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
   web:
-    image: node:22-slim
-    working_dir: /app
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: web
+    restart: unless-stopped
     depends_on:
-      - api
-    environment:
-      SIGNAL_API_URL: http://api:4000
+      api:
+        condition: service_healthy
     ports:
-      - "5173:4173"
-    volumes:
-      - .:/app
-    command: ["sh", "-c", "corepack enable && pnpm --filter @signal/web preview --host 0.0.0.0 --port 4173"]
+      - "127.0.0.1:5173:8080" # put Caddy/Nginx/Traefik TLS reverse proxy in front for public HTTPS
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
 
+  # Isolated Python 3.12 research utility (on-demand CLI profile: `docker compose --profile research run --rm python-research`)
   python-research:
+    profiles: ["research"]
     image: python:3.12-slim
     working_dir: /worker
+    read_only: true
     volumes:
-      - ./workers/python-research:/worker
+      - ./workers/python-research:/worker:ro
     command: ["python3", "worker.py"]
 
 volumes:

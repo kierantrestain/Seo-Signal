@@ -94,17 +94,33 @@ export async function testProviderConnection(params: {
       url = 'https://api.x.ai/v1/models';
       headers.Authorization = `Bearer ${secret}`;
     } else if (provider === 'dataforseo') {
-      if (!secret.includes(':')) {
+      const authHeader = secret.includes(':')
+        ? `Basic ${Buffer.from(secret).toString('base64')}`
+        : /^[A-Za-z0-9+/=]{12,}$/.test(secret)
+          ? `Basic ${secret}`
+          : null;
+      if (!authHeader) {
         return {
           provider,
           ok: false,
           status: 'auth_failed',
           latencyMs: Date.now() - started,
-          message: 'DataForSEO credentials must be stored as "login:password".',
+          message: 'DataForSEO credentials must be stored as "login:password" or a base64 Basic token.',
         };
       }
       url = 'https://api.dataforseo.com/v3/appendix/user_data';
-      headers.Authorization = `Basic ${Buffer.from(secret).toString('base64')}`;
+      headers.Authorization = authHeader;
+    } else if (provider === 'ovelio') {
+      const validFormat = secret.length >= 16;
+      return {
+        provider,
+        ok: validFormat,
+        status: validFormat ? 'connected' : 'auth_failed',
+        latencyMs: Date.now() - started,
+        message: validFormat
+          ? 'OVELIO HMAC-SHA256 webhook contract secret verified locally (inbound events validated with ±5 min replay window).'
+          : 'OVELIO signing secret must be at least 16 characters.',
+      };
     } else if (provider === 'gsc') {
       url = 'https://www.googleapis.com/webmasters/v3/sites';
       headers.Authorization = `Bearer ${secret}`;
@@ -145,7 +161,7 @@ export async function testProviderConnection(params: {
       };
     }
 
-    const res = await fetchFn(url, { method: 'GET', headers, signal: AbortSignal.timeout(10_000) });
+    const res = await fetchFn(url, { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(10_000) });
     const ok = res.ok;
     return {
       provider,

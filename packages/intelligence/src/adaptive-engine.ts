@@ -219,6 +219,47 @@ export function learnFromVerifiedOutcome(
   };
 }
 
+export interface StrategyRegressionAssessment {
+  regressed: boolean;
+  shouldRollback: boolean;
+  reason: string;
+}
+
+/** Evaluates whether a verified outcome signals a bounded regression requiring rollback guardrail. */
+export function detectStrategyRegression(
+  previous: StrategyRecord,
+  outcome: { verifiedLiveLift: number; status: 'significant_gain' | 'no_effect' | 'significant_regression' | 'insufficient_sample' },
+): StrategyRegressionAssessment {
+  if (outcome.status === 'significant_regression' || outcome.verifiedLiveLift <= -0.05) {
+    return {
+      regressed: true,
+      shouldRollback: true,
+      reason: `Verified live outcome regressed (${(outcome.verifiedLiveLift * 100).toFixed(1)}pp net lift vs prior baseline ${(previous.avgLift * 100).toFixed(1)}pp); bounded guardrail blocks promotion and recommends rollback.`,
+    };
+  }
+  return {
+    regressed: false,
+    shouldRollback: false,
+    reason: 'No statistically significant regression detected.',
+  };
+}
+
+/** Creates a deterministic rolled-back StrategyRecord restoring prior verified weights with incremented version. */
+export function buildRolledBackStrategy(
+  current: StrategyRecord,
+  restoreTarget: Pick<StrategyRecord, 'successes' | 'failures' | 'avgLift' | 'avgCostCents' | 'confidence'>,
+): StrategyRecord {
+  return {
+    ...current,
+    version: current.version + 1,
+    successes: restoreTarget.successes,
+    failures: restoreTarget.failures,
+    avgLift: restoreTarget.avgLift,
+    avgCostCents: restoreTarget.avgCostCents,
+    confidence: restoreTarget.confidence,
+  };
+}
+
 /**
  * Opt-in k-Anonymised Benchmarking Network aggregator.
  * Enforces strict consent (`benchmarkOptIn === true`) and k-anonymity (`k >= 5` distinct tenants)

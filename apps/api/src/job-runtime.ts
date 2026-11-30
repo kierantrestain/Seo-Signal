@@ -241,7 +241,7 @@ export const JOB_HANDLERS: Record<string, Handler> = {
       topResults: serp.organicResults as unknown as Array<Record<string, unknown>>,
       dataOrigin: 'live_observed',
     });
-    return { result: { snapshotId: snapId, rank: serp.brandRank }, actualCostCents: 15 };
+    return { result: { snapshotId: snapId, rank: serp.brandRank }, actualCostCents: serp.costCents ?? 15 };
   },
 
   async report_generate({ db, job }) {

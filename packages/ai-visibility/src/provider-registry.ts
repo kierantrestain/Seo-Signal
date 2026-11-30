@@ -430,23 +430,28 @@ export async function executeVisibilityProbe(
         }>;
       };
       const items = data.tasks?.[0]?.result?.[0]?.items ?? [];
-      const aiItem = items.find((i) => i.type === 'ai_overview' || i.type === 'ai_mode' || i.type === 'copilot');
+      const isOrganicEngine = req.engine === 'google_organic' || req.engine === 'bing_organic';
+      const aiItem = !isOrganicEngine
+        ? items.find((i) => i.type === 'ai_overview' || i.type === 'ai_mode' || i.type === 'copilot')
+        : undefined;
       if (aiItem) {
         rawText = aiItem.markdown ?? aiItem.text ?? '';
         for (const ref of aiItem.references ?? []) {
           if (ref.url) structuredCitations.push({ url: ref.url, title: ref.title });
         }
-      } else {
-        // Fallback to summarizing observed organic snippets without fabricating an AI overview
-        const organic = items.filter((i) => i.type === 'organic').slice(0, 5);
+      } else if (isOrganicEngine) {
+        const organic = items.filter((i) => i.type === 'organic').slice(0, 10);
         rawText =
           organic.length > 0
-            ? `[No AI block returned on ${req.engine}; top organic results observed] ` +
-              organic.map((o, i) => `${i + 1}. ${o.title ?? ''} — ${o.description ?? ''}`).join('\n')
-            : `[No AI block or organic results returned for "${req.query}" on ${req.engine}]`;
+            ? organic.map((o, i) => `${i + 1}. ${o.title ?? ''} — ${o.description ?? ''}`).join('\n')
+            : `[No organic results returned for "${req.query}" on ${req.engine}]`;
         for (const o of organic) {
           if (o.url) structuredCitations.push({ url: o.url, title: o.title });
         }
+      } else {
+        // Do NOT populate structuredCitations from organic SERP items when no AI answer block exists.
+        const organicCount = items.filter((i) => i.type === 'organic').length;
+        rawText = `[No AI answer block returned on ${req.engine} for "${req.query}" (${organicCount} organic SERP results present; 0 AI citations recorded)]`;
       }
       searchCalls = 1;
       dataOrigin = 'live_observed';

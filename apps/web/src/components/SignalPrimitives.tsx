@@ -22,13 +22,22 @@ export function OriginToken({ origin }: { origin: string }) {
   if (origin === 'live_observed') {
     return <Token label="Live" size="sm" />;
   }
+  if (origin === 'provider_estimate') {
+    return <Token label="Provider estimate" size="sm" />;
+  }
   if (origin === 'imported') {
     return <Token label="Imported" size="sm" />;
+  }
+  if (origin === 'derived') {
+    return <Token label="Derived" size="sm" />;
   }
   if (origin === 'simulated') {
     return <Token label="Simulated" size="sm" />;
   }
-  return <Token label="Demo data" size="sm" />;
+  if (origin === 'demo_seed') {
+    return <Token label="Demo data" size="sm" />;
+  }
+  return <Token label="Unknown origin" size="sm" />;
 }
 
 /**
@@ -63,7 +72,7 @@ export function StatMetric({
 
 /**
  * Primary chart moment: Multi-engine citation & mention comparison.
- * Restrained Stone & warm amber palette, muted gridlines, tabular labels.
+ * Uses Astryx design tokens (no raw hex values), muted gridlines, tabular labels.
  */
 export function EngineVisibilityChart({
   data,
@@ -96,32 +105,32 @@ export function EngineVisibilityChart({
         <Stack height={240} width="100%">
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={formatted} margin={{ top: 8, right: 12, left: 0, bottom: 4 }} barGap={6}>
-              <CartesianGrid strokeDasharray="2 4" vertical={false} stroke="var(--color-border-subtle, #e4e2dc)" />
+              <CartesianGrid strokeDasharray="2 4" vertical={false} stroke="var(--color-border)" />
               <XAxis
                 dataKey="label"
-                tick={{ fontSize: 12, fill: 'var(--color-text-secondary, #57534e)' }}
+                tick={{ fontSize: 12, fill: 'var(--color-text-secondary)' }}
                 axisLine={false}
                 tickLine={false}
               />
               <YAxis
                 domain={[0, 100]}
                 tickFormatter={(v) => `${v}%`}
-                tick={{ fontSize: 11, fill: 'var(--color-text-secondary, #57534e)' }}
+                tick={{ fontSize: 11, fill: 'var(--color-text-secondary)' }}
                 axisLine={false}
                 tickLine={false}
                 width={40}
               />
               <Tooltip
-                cursor={{ fill: 'rgba(120, 113, 108, 0.08)' }}
+                cursor={{ fill: 'var(--color-background-muted)' }}
                 contentStyle={{
-                  background: 'var(--color-bg-surface, #ffffff)',
-                  border: '1px solid var(--color-border-subtle, #d6d3d1)',
-                  borderRadius: 8,
+                  background: 'var(--color-background-card)',
+                  border: '1px solid var(--color-border)',
+                  borderRadius: 'var(--radius-md)',
                   fontSize: 12,
                 }}
               />
-              <Bar dataKey="mentionRate" name="Mention rate %" fill="#78716c" isAnimationActive={false} radius={[4, 4, 0, 0]} maxBarSize={28} />
-              <Bar dataKey="citationRate" name="Citation rate %" fill="#b46927" isAnimationActive={false} radius={[4, 4, 0, 0]} maxBarSize={28} />
+              <Bar dataKey="mentionRate" name="Mention rate %" fill="var(--color-data-gray-3)" isAnimationActive={false} radius={[4, 4, 0, 0]} maxBarSize={28} />
+              <Bar dataKey="citationRate" name="Citation rate %" fill="var(--color-data-orange-3)" isAnimationActive={false} radius={[4, 4, 0, 0]} maxBarSize={28} />
             </BarChart>
           </ResponsiveContainer>
         </Stack>

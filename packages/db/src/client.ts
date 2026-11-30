@@ -72,6 +72,12 @@ export async function createDatabase(options: CreateDatabaseOptions = {}): Promi
     };
   }
 
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'PostgreSQL DATABASE_URL (postgres:// or postgresql://) is required in production. Ephemeral PGlite storage is forbidden for production customer data.',
+    );
+  }
+
   const dataDir = options.pglitePath ?? process.env.SIGNAL_PGLITE_PATH ?? 'memory://';
   if (dataDir !== 'memory://') {
     fs.mkdirSync(dataDir, { recursive: true });

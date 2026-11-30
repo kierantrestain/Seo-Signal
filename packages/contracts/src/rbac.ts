@@ -50,3 +50,10 @@ export function canGrantRole(actor: Role, target: Role): boolean {
   if (!hasPermission(actor, 'members:manage')) return false;
   return ROLE_RANK[target] <= ROLE_RANK[actor];
 }
+
+/** Owners may manage any member (subject to last-owner protection); admins may only modify/remove lower-ranked roles. */
+export function canManageMember(actor: Role, targetCurrentRole: Role): boolean {
+  if (!hasPermission(actor, 'members:manage')) return false;
+  if (actor === 'owner') return true;
+  return ROLE_RANK[targetCurrentRole] < ROLE_RANK[actor];
+}

@@ -245,7 +245,7 @@ export function AutomationSection({
               <Text type="supporting" size="sm" color="secondary">
                 Ask the Central Assistant in plain English or target any of the six specialists directly. Read tools execute immediately; all write recommendations require human approval.
               </Text>
-              <Grid columns={3} gap={3}>
+              <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
                 <Selector
                   label="Target agent"
                   value={selectedAgent}
@@ -270,7 +270,7 @@ export function AutomationSection({
             </Stack>
           </Card>
 
-          <Grid columns={3} gap={3}>
+          <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
             {data.workforce.map((agent) => (
               <Card key={agent.id} padding={3}>
                 <Stack direction="vertical" gap={2}>
@@ -324,13 +324,32 @@ export function AutomationSection({
                           <Stack direction="horizontal" gap={1} align="center">
                             <Token label={t.agentId.replace(/_/g, ' ')} size="sm" />
                             <Token label={t.status.replace(/_/g, ' ')} size="sm" />
-                            {t.status !== 'cancelled' && (
+                            {(t.status === 'queued' || t.status === 'running' || t.status === 'awaiting_approval') && (
                               <Button
                                 label="Cancel"
                                 variant="ghost"
                                 size="sm"
                                 isDisabled={busy}
                                 onClick={() => void handleCancelTask(t.id)}
+                              />
+                            )}
+                            {(t.status === 'cancelled' || t.status === 'failed') && (
+                              <Button
+                                label="Retry"
+                                variant="ghost"
+                                size="sm"
+                                isDisabled={busy}
+                                onClick={() => {
+                                  setBusy(true);
+                                  void signalApi
+                                    .retryAutomationTask(t.id)
+                                    .then(() => {
+                                      setNotice({ status: 'info', text: `Retried task "${t.title}".` });
+                                      return onRefresh();
+                                    })
+                                    .catch((err) => setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Retry failed.' }))
+                                    .finally(() => setBusy(false));
+                                }}
                               />
                             )}
                           </Stack>
@@ -366,7 +385,11 @@ export function AutomationSection({
                               label="Download report"
                               variant="secondary"
                               size="sm"
-                              onClick={() => window.open(`/api/reports/${repId}/download`, '_blank', 'noopener,noreferrer')}
+                              onClick={() =>
+                                void signalApi
+                                  .downloadReport(repId, `${repId}.html`)
+                                  .catch((err) => setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Download failed.' }))
+                              }
                             />
                           )}
                         </Stack>
@@ -451,7 +474,7 @@ export function AutomationSection({
               <Text type="supporting" size="sm" color="secondary">
                 Diagnoses citation failure stage, selects the highest-UCB strategy from Strategy Memory, runs BM25 + extractability simulation, and verifies factual fidelity before queueing approval.
               </Text>
-              <Grid columns={2} gap={3}>
+              <Grid columns={{ minWidth: 280, max: 2 }} gap={3}>
                 <TextInput label="Target buyer query" value={loopQuery} onChange={setLoopQuery} />
                 <Selector
                   label="Target AI surface"
@@ -460,7 +483,7 @@ export function AutomationSection({
                   options={data.engines.map((e) => ({ value: e.engine, label: e.displayName }))}
                 />
               </Grid>
-              <Grid columns={3} gap={3}>
+              <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
                 <TextArea label="Current baseline copy" value={loopBaseline} onChange={setLoopBaseline} rows={5} />
                 <TextArea label="Proposed candidate copy" value={loopCandidate} onChange={setLoopCandidate} rows={5} />
                 <TextArea label="Verified source evidence" value={loopEvidence} onChange={setLoopEvidence} rows={5} />
@@ -499,7 +522,7 @@ export function AutomationSection({
           <Card padding={4}>
             <Stack direction="vertical" gap={3}>
               <Text type="large" size="base" weight="medium">Recurring automation schedules</Text>
-              <Grid columns={3} gap={3}>
+              <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
                 <Selector
                   label="Job type"
                   value={schedJobType}
@@ -593,7 +616,7 @@ export function AutomationSection({
                     <Token label={benchmark.adaptiveOutperformedFixed ? 'Adaptive outperforms fixed' : 'Baseline'} size="sm" />
                   </Stack>
                 </Stack>
-                <Grid columns={4} gap={3}>
+                <Grid columns={{ minWidth: 210, max: 4 }} gap={3}>
                   <StatMetric label="Adaptive cumulative lift" value={`+${benchmark.adaptiveCumulativeLift.toFixed(2)}`} comparison={`Fixed baseline: +${benchmark.fixedRuleCumulativeLift.toFixed(2)}`} />
                   <StatMetric label="Adaptive lift per £1" value={benchmark.adaptiveLiftPerPound.toFixed(2)} comparison={`Fixed baseline: ${benchmark.fixedRuleLiftPerPound.toFixed(2)}`} />
                   <StatMetric label="Adaptive avg cost" value={formatCostPence(benchmark.adaptiveAvgCostCents)} comparison={`Fixed baseline: ${formatCostPence(benchmark.fixedRuleAvgCostCents)}`} />
@@ -613,10 +636,32 @@ export function AutomationSection({
                     <Text type="body" size="sm" weight="semibold">{s.name} (v{s.version})</Text>
                     <Text type="supporting" size="xsm" color="secondary">{s.limitations || s.description}</Text>
                   </Stack>
-                  <Stack direction="horizontal" gap={1.5}>
+                  <Stack direction="horizontal" gap={1.5} align="center" wrap="wrap">
                     <Token label={`+${Math.round(s.avgLift * 100)}% avg lift`} size="sm" />
                     <Token label={`${s.successes}W / ${s.failures}L`} size="sm" />
                     <Token label={formatCostPence(s.avgCostCents)} size="sm" />
+                    {s.version > 1 && (
+                      <Button
+                        label="Rollback"
+                        variant="ghost"
+                        size="sm"
+                        isDisabled={busy}
+                        onClick={() => {
+                          setBusy(true);
+                          void signalApi
+                            .rollbackStrategy(s.id)
+                            .then((res) => {
+                              setNotice({
+                                status: 'info',
+                                text: `Rolled back "${s.name}" to v${res.restoredFromVersion} weights (now v${res.strategy.version}).`,
+                              });
+                              return onRefresh();
+                            })
+                            .catch((err) => setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Rollback failed.' }))
+                            .finally(() => setBusy(false));
+                        }}
+                      />
+                    )}
                   </Stack>
                 </Stack>
               ))}
@@ -701,7 +746,7 @@ export function ReportsSection({
     try {
       const res = await signalApi.generateReport(data.project.id, { format: 'pdf', dataset: 'executive' });
       setNotice({ status: 'info', text: `Generated binary PDF report "${res.report.title}".` });
-      window.open(res.downloadUrl, '_blank', 'noopener,noreferrer');
+      await signalApi.downloadReport(res.report.id, `${res.report.id}.pdf`);
       await loadReports();
     } catch (err) {
       setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to generate PDF report.' });
@@ -825,7 +870,7 @@ export function ReportsSection({
         />
       )}
 
-      <Grid columns={3} gap={4}>
+      <Grid columns={{ minWidth: 240, max: 3 }} gap={4}>
         <Card padding={4}>
           <Stack direction="vertical" gap={3}>
             <Text type="large" size="base" weight="medium">White-label executive report</Text>
@@ -891,7 +936,7 @@ export function ReportsSection({
               <Token label={`Attribution / spend: ${roiRatio}`} size="sm" />
             </Stack>
           </Stack>
-          <Grid columns={5} gap={2}>
+          <Grid columns={{ minWidth: 160, max: 5 }} gap={2}>
             <TextInput label="External ref" value={ovRef} onChange={setOvRef} size="sm" />
             <Selector
               label="Event"
@@ -940,7 +985,11 @@ export function ReportsSection({
                   label="Download"
                   variant="secondary"
                   size="sm"
-                  onClick={() => window.open(`/api/reports/${r.id}/download`, '_blank', 'noopener,noreferrer')}
+                  onClick={() =>
+                    void signalApi
+                      .downloadReport(r.id, `${r.id}.${r.format}`)
+                      .catch((err) => setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to download report.' }))
+                  }
                 />
               </Stack>
             ))
@@ -985,10 +1034,11 @@ export function SettingsSection({
   const [selectedProvider, setSelectedProvider] = useState('openai');
   const [secretValue, setSecretValue] = useState('');
 
-  // Connector form
+  // Connector form & list
   const [connKind, setConnKind] = useState<'wordpress' | 'github_pr' | 'webhook'>('wordpress');
   const [connName, setConnName] = useState('');
   const [connTarget, setConnTarget] = useState('');
+  const [projectConnectors, setProjectConnectors] = useState<Array<{ id: string; kind: string; name: string; enabled: boolean }>>([]);
 
   // Members state
   const [members, setMembers] = useState<Awaited<ReturnType<typeof authApi.listMembers>>['members']>([]);
@@ -1003,14 +1053,28 @@ export function SettingsSection({
   const [tokenRole, setTokenRole] = useState('analyst');
   const [mintedToken, setMintedToken] = useState<string | null>(null);
 
-  // Branding & tenant state
+  // Branding, license & tenant state
   const [tenant, setTenant] = useState<Awaited<ReturnType<typeof signalApi.getTenant>>['tenant'] | null>(null);
   const [license, setLicense] = useState<Awaited<ReturnType<typeof signalApi.getTenant>>['tenant']['license'] | null>(null);
+  const [licenseKeyInput, setLicenseKeyInput] = useState('');
   const [brandName, setBrandName] = useState('SIGNAL Search Intelligence');
   const [reportFooter, setReportFooter] = useState('Generated by SIGNAL · Evidence-led Search Intelligence');
 
   // Audit logs
   const [auditLogs, setAuditLogs] = useState<Awaited<ReturnType<typeof signalApi.listAuditLogs>>['auditLogs']>([]);
+
+  async function loadProjectConnectors() {
+    if (!activeProjectId) {
+      setProjectConnectors([]);
+      return;
+    }
+    try {
+      const res = await signalApi.listConnectors(activeProjectId);
+      setProjectConnectors(res.connectors);
+    } catch {
+      setProjectConnectors([]);
+    }
+  }
 
   async function loadAdminData() {
     try {
@@ -1035,6 +1099,26 @@ export function SettingsSection({
   useEffect(() => {
     void loadAdminData();
   }, []);
+
+  useEffect(() => {
+    void loadProjectConnectors();
+  }, [activeProjectId]);
+
+  async function handleActivateLicense() {
+    if (!licenseKeyInput.trim()) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await signalApi.activateLicense(licenseKeyInput.trim());
+      setLicenseKeyInput('');
+      setNotice({ status: 'info', text: `Activated offline perpetual ${res.license.tier} license (${res.license.verificationMode ?? 'verified'}).` });
+      await loadAdminData();
+    } catch (err) {
+      setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to activate license key.' });
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handleStoreSecret() {
     if (!secretValue.trim()) return;
@@ -1204,7 +1288,7 @@ export function SettingsSection({
 
       {tab === 'integrations' && (
         <Stack direction="vertical" gap={4}>
-          <Grid columns={2} gap={4}>
+          <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
             <Card padding={4}>
               <Stack direction="vertical" gap={3}>
                 <Text type="large" size="base" weight="medium">Encrypted BYOK credential vault (AES-256-GCM)</Text>
@@ -1251,7 +1335,43 @@ export function SettingsSection({
                   onChange={setConnTarget}
                   placeholder={connKind === 'github_pr' ? 'org/marketing-site' : 'https://example.co.uk'}
                 />
-                <Button label="Add connector to active project" variant="secondary" isDisabled={busy || !connName.trim() || !connTarget.trim()} onClick={() => void handleCreateConnector()} />
+                <Button
+                  label="Add connector to active project"
+                  variant="secondary"
+                  isDisabled={busy || !activeProjectId || !connName.trim() || !connTarget.trim()}
+                  onClick={() => void handleCreateConnector().then(loadProjectConnectors)}
+                />
+                {projectConnectors.length > 0 && (
+                  <Stack direction="vertical" gap={1.5}>
+                    <Divider />
+                    <Text type="supporting" size="xsm" weight="semibold">Configured connectors ({projectConnectors.length})</Text>
+                    {projectConnectors.map((c) => (
+                      <Stack key={c.id} direction="horizontal" justify="between" align="center" gap={2}>
+                        <Stack direction="vertical" gap={0}>
+                          <Text type="body" size="sm" weight="medium">{c.name}</Text>
+                          <Text type="supporting" size="xsm" color="secondary">{c.kind.replace(/_/g, ' ')}</Text>
+                        </Stack>
+                        <Button
+                          label="Disconnect"
+                          variant="ghost"
+                          size="sm"
+                          isDisabled={busy}
+                          onClick={() => {
+                            setBusy(true);
+                            void signalApi
+                              .deleteConnector(activeProjectId, c.id)
+                              .then(() => {
+                                setNotice({ status: 'info', text: `Disconnected connector "${c.name}".` });
+                                return loadProjectConnectors();
+                              })
+                              .catch((err) => setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to disconnect connector.' }))
+                              .finally(() => setBusy(false));
+                          }}
+                        />
+                      </Stack>
+                    ))}
+                  </Stack>
+                )}
               </Stack>
             </Card>
           </Grid>
@@ -1260,7 +1380,7 @@ export function SettingsSection({
             <Stack direction="vertical" gap={2}>
               <Text type="large" size="base" weight="medium">All supported integrations ({integrations.length})</Text>
               <Divider />
-              <Grid columns={3} gap={2}>
+              <Grid columns={{ minWidth: 240, max: 3 }} gap={2}>
                 {integrations.map((item) => (
                   <Card key={item.provider} padding={3}>
                     <Stack direction="vertical" gap={2}>
@@ -1269,7 +1389,14 @@ export function SettingsSection({
                         <Token label={item.configured ? 'Configured' : 'Unset'} size="sm" />
                       </Stack>
                       <Text type="supporting" size="xsm" color="secondary">{item.category.replace(/_/g, ' ')}</Text>
-                      <Stack direction="horizontal" gap={1.5}>
+                      <Stack direction="horizontal" gap={1.5} wrap="wrap">
+                        <Button
+                          label={item.configured ? 'Reconnect' : 'Configure'}
+                          variant="ghost"
+                          size="sm"
+                          isDisabled={busy}
+                          onClick={() => setSelectedProvider(item.provider)}
+                        />
                         <Button
                           label="Test"
                           variant="secondary"
@@ -1297,7 +1424,7 @@ export function SettingsSection({
       )}
 
       {tab === 'members' && (
-        <Grid columns={2} gap={4}>
+        <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
           <Card padding={4}>
             <Stack direction="vertical" gap={3}>
               <Text type="large" size="base" weight="medium">Invite or add workspace member</Text>
@@ -1329,20 +1456,50 @@ export function SettingsSection({
               <Text type="large" size="base" weight="medium">Workspace members ({members.length})</Text>
               <Divider />
               {members.map((m) => (
-                <Stack key={m.userId} direction="horizontal" justify="between" align="center" gap={2}>
+                <Stack key={m.userId} direction="horizontal" justify="between" align="center" wrap="wrap" gap={2}>
                   <Stack direction="vertical" gap={0}>
                     <Text type="body" size="sm" weight="semibold">{m.name}</Text>
                     <Text type="supporting" size="xsm" color="secondary">{m.email}</Text>
                   </Stack>
                   <Stack direction="horizontal" gap={1.5} align="center">
-                    <Token label={m.role} size="sm" />
-                    {m.role !== 'owner' && (
-                      <Button
-                        label="Remove"
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => void authApi.removeMember(m.userId).then(loadAdminData)}
-                      />
+                    {m.role === 'owner' ? (
+                      <Token label={m.role} size="sm" />
+                    ) : (
+                      <>
+                        <Selector
+                          label="Member role"
+                          isLabelHidden
+                          size="sm"
+                          value={m.role}
+                          onChange={(nextRole) => {
+                            if (typeof nextRole !== 'string' || nextRole === m.role) return;
+                            void authApi
+                              .updateMemberRole(m.userId, nextRole)
+                              .then(() => {
+                                setNotice({ status: 'info', text: `Updated ${m.email} role to ${nextRole}.` });
+                                return loadAdminData();
+                              })
+                              .catch((err) => setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to update role.' }));
+                          }}
+                          options={[
+                            { value: 'admin', label: 'Admin' },
+                            { value: 'editor', label: 'Editor' },
+                            { value: 'analyst', label: 'Analyst' },
+                            { value: 'viewer', label: 'Viewer' },
+                          ]}
+                        />
+                        <Button
+                          label="Remove"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() =>
+                            void authApi
+                              .removeMember(m.userId)
+                              .then(loadAdminData)
+                              .catch((err) => setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to remove member.' }))
+                          }
+                        />
+                      </>
                     )}
                   </Stack>
                 </Stack>
@@ -1353,7 +1510,7 @@ export function SettingsSection({
       )}
 
       {tab === 'tokens' && (
-        <Grid columns={2} gap={4}>
+        <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
           <Card padding={4}>
             <Stack direction="vertical" gap={3}>
               <Text type="large" size="base" weight="medium">Create tenant-scoped API token</Text>
@@ -1403,7 +1560,12 @@ export function SettingsSection({
                         label="Revoke"
                         variant="ghost"
                         size="sm"
-                        onClick={() => void authApi.revokeToken(t.id).then(loadAdminData)}
+                        onClick={() =>
+                          void authApi
+                            .revokeToken(t.id)
+                            .then(loadAdminData)
+                            .catch((err) => setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to revoke token.' }))
+                        }
                       />
                     )}
                   </Stack>
@@ -1415,7 +1577,7 @@ export function SettingsSection({
       )}
 
       {tab === 'branding' && (
-        <Grid columns={2} gap={4}>
+        <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
           <Card padding={4}>
             <Stack direction="vertical" gap={3}>
               <Text type="large" size="base" weight="medium">White-label agency branding</Text>
@@ -1447,7 +1609,12 @@ export function SettingsSection({
                       label="Delete"
                       variant="ghost"
                       size="sm"
-                      onClick={() => void signalApi.deleteSavedView(v.id).then(onRefreshSavedViews)}
+                      onClick={() =>
+                        void signalApi
+                          .deleteSavedView(v.id)
+                          .then(onRefreshSavedViews)
+                          .catch((err) => setNotice({ status: 'error', text: err instanceof Error ? err.message : 'Unable to delete saved view.' }))
+                      }
                     />
                   </Stack>
                 ))
@@ -1459,7 +1626,7 @@ export function SettingsSection({
 
       {tab === 'workspace' && (
         <Stack direction="vertical" gap={4}>
-          <Grid columns={2} gap={4}>
+          <Grid columns={{ minWidth: 280, max: 2 }} gap={4}>
             <Card padding={4}>
               <Stack direction="vertical" gap={3}>
                 <Stack direction="horizontal" justify="between" align="center">
@@ -1488,7 +1655,7 @@ export function SettingsSection({
               <Stack direction="vertical" gap={3}>
                 <Text type="large" size="base" weight="medium">Perpetual license & customer-owned backup</Text>
                 {license && (
-                  <Stack direction="vertical" gap={1}>
+                  <Stack direction="vertical" gap={1.5}>
                     <Stack direction="horizontal" gap={1.5} wrap="wrap">
                       <Token label={`Tier: ${license.tier}`} size="sm" />
                       <Token label={license.valid ? 'Offline verified' : 'Invalid key'} size="sm" />
@@ -1498,8 +1665,30 @@ export function SettingsSection({
                     <Text type="supporting" size="xsm" color="secondary">
                       {license.reason ?? 'Perpetual offline license verified.'} No vendor phone-home or license lock-out.
                     </Text>
+                    {license.costSeparationNotice && (
+                      <Text type="supporting" size="xsm" color="secondary">
+                        {license.costSeparationNotice}
+                      </Text>
+                    )}
                   </Stack>
                 )}
+                <Stack direction="horizontal" gap={2} align="end">
+                  <TextInput
+                    label="Activate offline perpetual key"
+                    value={licenseKeyInput}
+                    onChange={setLicenseKeyInput}
+                    placeholder="SIG-PERP-V2-AGY-... or SIG-PERP-AGY-..."
+                    size="sm"
+                  />
+                  <Button
+                    label="Activate"
+                    variant="secondary"
+                    size="sm"
+                    isDisabled={busy || !licenseKeyInput.trim()}
+                    onClick={() => void handleActivateLicense()}
+                  />
+                </Stack>
+                <Divider />
                 <Text type="supporting" size="sm" color="secondary">
                   Export a SHA-256 checksum-verified JSON snapshot of your entire tenant workspace, or self-host via Docker Compose.
                 </Text>

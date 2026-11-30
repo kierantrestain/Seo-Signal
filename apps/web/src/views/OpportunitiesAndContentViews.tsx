@@ -156,7 +156,7 @@ export function OpportunitiesSection({
                   </Stack>
                 </Stack>
 
-                <Grid columns={4} gap={3}>
+                <Grid columns={{ minWidth: 210, max: 4 }} gap={3}>
                   <Card padding={2}>
                     <Stack direction="vertical" gap={0}>
                       <Text type="supporting" size="xsm" color="secondary">Commercial value</Text>
@@ -192,7 +192,7 @@ export function OpportunitiesSection({
                 </Grid>
 
                 {(opp.proposedSolution || opp.successCriteria) && (
-                  <Grid columns={2} gap={3}>
+                  <Grid columns={{ minWidth: 280, max: 2 }} gap={3}>
                     <Stack direction="vertical" gap={0.5}>
                       <Text type="supporting" size="xsm" weight="semibold">Proposed solution</Text>
                       <Text type="supporting" size="sm" color="secondary">
@@ -295,7 +295,7 @@ export function ContentSection({
     try {
       const res = await signalApi.listContent(data.project.id);
       setDocs(res.documents);
-      if (!selectedId && res.documents[0]) {
+      if (!selectedId && !prefill && res.documents[0]) {
         selectDoc(res.documents[0]);
       }
     } catch {
@@ -309,7 +309,7 @@ export function ContentSection({
     setTargetUrl(doc.targetUrl);
     setTargetQuery(doc.targetQuery);
     setBodyMarkdown(doc.bodyMarkdown);
-    if (!sourceEvidence.trim()) setSourceEvidence(doc.bodyMarkdown);
+    setSourceEvidence(doc.bodyMarkdown);
   }
 
   useEffect(() => {
@@ -418,7 +418,7 @@ export function ContentSection({
         />
       )}
 
-      <Grid columns={3} gap={4}>
+      <Grid columns={{ minWidth: 260, max: 3 }} gap={4}>
         <Card padding={4}>
           <Stack direction="vertical" gap={3}>
             <Stack direction="horizontal" justify="between" align="center">
@@ -506,7 +506,7 @@ export function ContentSection({
               </Stack>
 
               <TextInput label="Document title" value={title} onChange={setTitle} placeholder="Commercial CCTV drain survey pricing guide" />
-              <Grid columns={2} gap={2}>
+              <Grid columns={{ minWidth: 280, max: 2 }} gap={2}>
                 <TextInput label="Target URL" value={targetUrl} onChange={setTargetUrl} />
                 <TextInput label="Target query" value={targetQuery} onChange={setTargetQuery} />
               </Grid>

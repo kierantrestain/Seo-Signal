@@ -180,6 +180,7 @@ export interface BusinessProfileSnapshot {
 export async function fetchGoogleBusinessProfileMetrics(params: {
   accessToken?: string;
   locationId: string;
+  days?: number;
   fetchImpl?: FetchLike;
 }): Promise<BusinessProfileSnapshot> {
   if (!params.accessToken?.trim()) {
@@ -189,7 +190,16 @@ export async function fetchGoogleBusinessProfileMetrics(params: {
     );
   }
   const fetchFn = params.fetchImpl ?? fetch;
-  const url = `https://businessprofileperformance.googleapis.com/v1/locations/${encodeURIComponent(params.locationId)}:fetchMultiDailyMetricsTimeSeries?dailyMetrics=WEBSITE_CLICKS&dailyMetrics=CALL_CLICKS&dailyMetrics=BUSINESS_DIRECTION_REQUESTS&dailyMetrics=BUSINESS_IMPRESSIONS_DESKTOP_SEARCH`;
+  const end = new Date();
+  const start = new Date(Date.now() - Math.max(1, Math.min(180, params.days ?? 30)) * 86_400_000);
+  const rangeParams =
+    `&dailyRange.startDate.year=${start.getUTCFullYear()}` +
+    `&dailyRange.startDate.month=${start.getUTCMonth() + 1}` +
+    `&dailyRange.startDate.day=${start.getUTCDate()}` +
+    `&dailyRange.endDate.year=${end.getUTCFullYear()}` +
+    `&dailyRange.endDate.month=${end.getUTCMonth() + 1}` +
+    `&dailyRange.endDate.day=${end.getUTCDate()}`;
+  const url = `https://businessprofileperformance.googleapis.com/v1/locations/${encodeURIComponent(params.locationId)}:fetchMultiDailyMetricsTimeSeries?dailyMetrics=WEBSITE_CLICKS&dailyMetrics=CALL_CLICKS&dailyMetrics=BUSINESS_DIRECTION_REQUESTS&dailyMetrics=BUSINESS_IMPRESSIONS_DESKTOP_SEARCH${rangeParams}`;
   const resp = await fetchFn(url, {
     signal: AbortSignal.timeout(20_000),
     headers: { Authorization: `Bearer ${params.accessToken.trim()}` },

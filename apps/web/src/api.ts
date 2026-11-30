@@ -457,7 +457,7 @@ export const signalApi = {
         licenseTier: string;
         licenseKeyMasked: string;
         whiteLabelBrand?: { brandName?: string; accentHex?: string; reportFooter?: string };
-        license?: { tier: string; maxProjects: number; maxMembers: number; whiteLabelReports: boolean; perpetual: boolean; valid: boolean; reason?: string };
+        license?: { tier: string; maxProjects: number; maxMembers: number; whiteLabelReports: boolean; perpetual: boolean; valid: boolean; verificationMode?: string; costSeparationNotice?: string; reason?: string };
       };
     }>('/api/tenant'),
   updateBranding: (payload: { brandName: string; accentHex?: string; reportFooter: string }) =>
@@ -632,6 +632,12 @@ export const signalApi = {
     }>(`/api/projects/${projectId}/automation/tasks`, { method: 'POST', body: JSON.stringify(payload) }),
   cancelAutomationTask: (taskId: string) =>
     apiFetch<{ task: AutomationTaskRecord }>(`/api/automation/tasks/${taskId}/cancel`, { method: 'POST', body: JSON.stringify({}) }),
+  retryAutomationTask: (taskId: string) =>
+    apiFetch<{ retriedFromTaskId: string; task: AutomationTaskRecord }>(`/api/automation/tasks/${taskId}/retry`, { method: 'POST', body: JSON.stringify({}) }),
+  listConnectors: (projectId: string) =>
+    apiFetch<{ connectors: Array<{ id: string; kind: string; name: string; enabled: boolean }> }>(`/api/projects/${projectId}/connectors`),
+  deleteConnector: (projectId: string, connectorId: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/projects/${projectId}/connectors/${connectorId}`, { method: 'DELETE' }),
   listSchedules: (projectId: string) => apiFetch<{ schedules: ScheduleRecord[] }>(`/api/projects/${projectId}/schedules`),
   createSchedule: (projectId: string, payload: { jobType: string; everyMinutes: number; payload?: Record<string, unknown> }) =>
     apiFetch<{ schedule: ScheduleRecord }>(`/api/projects/${projectId}/schedules`, { method: 'POST', body: JSON.stringify(payload) }),
@@ -670,8 +676,13 @@ export const signalApi = {
         finalStrategyWeights: Array<{ strategyKey: string; trials: number; avgLift: number; confidence: number }>;
       };
     }>('/api/intelligence/adaptive-benchmark'),
-  learnStrategy: (strategyId: string, payload: { verifiedLiveLift: number; actualCostCents: number; succeeded: boolean }) =>
+  learnStrategy: (strategyId: string, payload: { experimentId: string }) =>
     apiFetch(`/api/strategies/${strategyId}/learn`, { method: 'POST', body: JSON.stringify(payload) }),
+  rollbackStrategy: (strategyId: string) =>
+    apiFetch<{ strategy: { id: string; version: number }; restoredFromVersion: number }>(`/api/strategies/${strategyId}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
   getBenchmarkNetwork: () =>
     apiFetch<{
       minKThreshold: number;
@@ -688,6 +699,22 @@ export const signalApi = {
       `/api/projects/${projectId}/reports/generate`,
       { method: 'POST', body: JSON.stringify(payload) },
     ),
+  downloadReport: async (reportId: string, fallbackName = 'signal-report') => {
+    const headers: Record<string, string> = {};
+    if (activeTenantId) headers['x-signal-tenant'] = activeTenantId;
+    const res = await fetch(`/api/reports/${reportId}/download`, { credentials: 'include', headers });
+    if (!res.ok) throw new Error(`Report download failed (HTTP ${res.status})`);
+    const blob = await res.blob();
+    const disp = res.headers.get('content-disposition') ?? '';
+    const match = disp.match(/filename="([^"]+)"/);
+    const filename = match?.[1] ?? fallbackName;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
   runProspectAudit: (payload: { url: string; prospectName?: string; html?: string }) =>
     apiFetch<{ reportId: string; audit: { readinessScore: number; defects: Array<{ code: string; severity: string; message: string; recommendation: string }> }; html: string }>(
       '/api/reports/prospect-audit',
@@ -698,7 +725,7 @@ export const signalApi = {
     payload: { externalRef: string; eventType: 'referral' | 'enquiry' | 'qualified_lead' | 'conversion'; referrer: string; landingUrl: string; valuePence: number },
   ) => apiFetch(`/api/projects/${projectId}/integrations/ovelio/events`, { method: 'POST', body: JSON.stringify(payload) }),
 
-  // Saved Views, Secrets, Backups & Audit Trail
+  // Saved Views, Secrets, Licensing, Backups & Audit Trail
   listSavedViews: () => apiFetch<{ savedViews: SavedViewRecord[] }>('/api/saved-views'),
   createSavedView: (payload: { projectId?: string; section: string; name: string; filters: Record<string, unknown> }) =>
     apiFetch<{ savedView: SavedViewRecord }>('/api/saved-views', { method: 'POST', body: JSON.stringify(payload) }),
@@ -706,6 +733,11 @@ export const signalApi = {
   listSecrets: () => apiFetch<{ secrets: Array<{ id: string; provider: string; keyName: string; updatedAt: string }> }>('/api/secrets'),
   storeSecret: (payload: { provider: string; keyName: string; value: string }) =>
     apiFetch('/api/secrets', { method: 'POST', body: JSON.stringify(payload) }),
+  activateLicense: (licenseKey: string) =>
+    apiFetch<{ license: { tier: string; maxProjects: number; maxMembers: number; valid: boolean; verificationMode?: string; costSeparationNotice?: string; reason?: string } }>(
+      '/api/admin/license',
+      { method: 'POST', body: JSON.stringify({ licenseKey }) },
+    ),
   exportBackup: () => apiFetch<Record<string, unknown>>('/api/admin/backup'),
   listAuditLogs: () =>
     apiFetch<{ auditLogs: Array<{ id: string; actorId: string; action: string; resourceType: string; resourceId: string; createdAt: string }> }>('/api/audit-logs'),

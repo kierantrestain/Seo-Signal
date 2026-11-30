@@ -41,6 +41,15 @@ export interface MultiPageCrawlPage extends PageAuditResult {
   skippedUnchanged?: boolean;
 }
 
+export interface InternalLinkOpportunity {
+  sourceUrl: string;
+  targetUrl: string;
+  suggestedAnchorText: string;
+  sharedTopics: string[];
+  targetInboundCount: number;
+  evidence: string;
+}
+
 export interface MultiPageCrawlResult {
   seedUrl: string;
   pagesDiscovered: number;
@@ -49,6 +58,7 @@ export interface MultiPageCrawlResult {
   avgReadinessScore: number;
   robots: RobotsPolicySummary;
   orphanUrls: string[];
+  internalLinkOpportunities: InternalLinkOpportunity[];
   groupedIssues: GroupedCrawlIssue[];
   pages: MultiPageCrawlPage[];
 }
@@ -68,10 +78,14 @@ export function parseRobotsTxt(raw: string): RobotsPolicySummary {
   const sitemaps: string[] = [];
   const rulesByAgent = new Map<string, { allow: string[]; disallow: string[] }>();
   let currentAgents: string[] = [];
+  let sawRuleInGroup = false;
 
   for (const rawLine of raw.split(/\r?\n/)) {
     const line = rawLine.replace(/#.*$/, '').trim();
-    if (!line) continue;
+    if (!line) {
+      sawRuleInGroup = false;
+      continue;
+    }
     const colon = line.indexOf(':');
     if (colon < 0) continue;
     const key = line.slice(0, colon).trim().toLowerCase();
@@ -81,13 +95,20 @@ export function parseRobotsTxt(raw: string): RobotsPolicySummary {
       sitemaps.push(val);
     } else if (key === 'user-agent' && val) {
       const ua = val.toLowerCase();
-      currentAgents = [ua];
+      if (sawRuleInGroup) {
+        currentAgents = [ua];
+        sawRuleInGroup = false;
+      } else if (!currentAgents.includes(ua)) {
+        currentAgents.push(ua);
+      }
       if (!rulesByAgent.has(ua)) rulesByAgent.set(ua, { allow: [], disallow: [] });
     } else if (key === 'disallow') {
+      sawRuleInGroup = true;
       for (const ua of currentAgents) {
         rulesByAgent.get(ua)?.disallow.push(val);
       }
     } else if (key === 'allow') {
+      sawRuleInGroup = true;
       for (const ua of currentAgents) {
         rulesByAgent.get(ua)?.allow.push(val);
       }
@@ -491,6 +512,72 @@ export async function runMultiPageSiteCrawl(params: {
     });
   }
 
+  // Internal linking opportunities: recommend contextual links from topically overlapping hub pages
+  // to orphan URLs and under-linked pages (< 2 inbound links)
+  const STOP_WORDS = new Set(['https', 'http', 'www', 'com', 'co', 'uk', 'org', 'net', 'html', 'index', 'page', 'the', 'and', 'for', 'with', 'from']);
+  const tokenizeUrlAndTitle = (u: string, title?: string | null): Set<string> => {
+    const raw = `${u} ${title ?? ''}`.toLowerCase().replace(/[^a-z0-9]+/g, ' ');
+    return new Set(raw.split(/\s+/).filter((t) => t.length >= 3 && !STOP_WORDS.has(t)));
+  };
+  const deriveAnchor = (u: string, title?: string | null): string => {
+    if (title && title.trim().length >= 4) return title.trim().split(/\s*[|–—-]\s*/)[0]!.slice(0, 65);
+    try {
+      const segs = new URL(u).pathname.split('/').filter(Boolean);
+      const last = segs[segs.length - 1] ?? 'homepage';
+      return last.replace(/[-_]+/g, ' ').replace(/\.\w+$/, '').trim() || 'learn more';
+    } catch {
+      return 'learn more';
+    }
+  };
+
+  const pageByUrl = new Map(pages.map((p) => [p.url, p]));
+  const underLinkedTargets = Array.from(
+    new Set([
+      ...orphanUrls,
+      ...pages
+        .filter((p) => p.url !== params.seedUrl && p.url !== `${origin}/` && (inboundCounts.get(p.url) ?? 0) < 2)
+        .map((p) => p.url),
+    ]),
+  );
+
+  const internalLinkOpportunities: InternalLinkOpportunity[] = [];
+  for (const targetUrl of underLinkedTargets) {
+    const targetPage = pageByUrl.get(targetUrl);
+    const targetTokens = tokenizeUrlAndTitle(targetUrl, targetPage?.title);
+    const inbound = inboundCounts.get(targetUrl) ?? 0;
+
+    let bestSource: MultiPageCrawlPage | null = null;
+    let bestOverlap: string[] = [];
+    let bestScore = -1;
+
+    for (const candidate of pages) {
+      if (candidate.url === targetUrl) continue;
+      if (candidate.internalLinks.includes(targetUrl)) continue;
+      const candTokens = tokenizeUrlAndTitle(candidate.url, candidate.title);
+      const shared = Array.from(targetTokens).filter((t) => candTokens.has(t));
+      const score = shared.length * 10 + Math.min(5, candidate.internalLinks.length);
+      if (score > bestScore) {
+        bestScore = score;
+        bestSource = candidate;
+        bestOverlap = shared.slice(0, 4);
+      }
+    }
+
+    if (bestSource) {
+      internalLinkOpportunities.push({
+        sourceUrl: bestSource.url,
+        targetUrl,
+        suggestedAnchorText: deriveAnchor(targetUrl, targetPage?.title),
+        sharedTopics: bestOverlap,
+        targetInboundCount: inbound,
+        evidence:
+          inbound === 0
+            ? `Orphan URL (0 inbound links); ${bestSource.url} does not link here${bestOverlap.length ? ` despite shared topics: ${bestOverlap.join(', ')}` : ''}`
+            : `Low internal authority (${inbound} inbound link); add contextual link from ${bestSource.url}${bestOverlap.length ? ` (shared topics: ${bestOverlap.join(', ')})` : ''}`,
+      });
+    }
+  }
+
   const allDefects = [...pages.flatMap((p) => p.defects), ...siteDefects];
   const groupedIssues = groupDefectsAcrossPages(allDefects);
   const avgReadinessScore =
@@ -504,6 +591,7 @@ export async function runMultiPageSiteCrawl(params: {
     avgReadinessScore,
     robots,
     orphanUrls,
+    internalLinkOpportunities: internalLinkOpportunities.slice(0, 20),
     groupedIssues,
     pages,
   };

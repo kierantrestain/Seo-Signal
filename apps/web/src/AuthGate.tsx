@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Radar } from 'lucide-react';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Button } from '@astryxdesign/core/Button';
@@ -13,10 +13,6 @@ import { defaultThemeSlug, themes } from './astryx-themes.js';
 import { authApi, setActiveTenant, setUnauthenticatedHandler, type MembershipRecord, type SessionRecord } from './api.js';
 
 const MIN_PASSWORD = 12;
-
-// Standalone auth page paints its own body background (no host shell).
-const pageStyle: CSSProperties = { minHeight: '100vh', backgroundColor: 'var(--color-background-body)' };
-const contentStyle: CSSProperties = { width: '100%', maxWidth: 400 };
 
 type GateState =
   | { kind: 'loading' }
@@ -79,8 +75,8 @@ export function AuthGate({ children }: { children: (ctx: SessionContextValue) =>
 
   return (
     <Theme theme={themes[defaultThemeSlug]} mode="light">
-      <Center role="main" axis="both" padding={6} style={pageStyle}>
-        <VStack gap={4} hAlign="center" style={contentStyle}>
+      <Center role="main" axis="both" padding={6} minHeight="100vh">
+        <VStack gap={4} hAlign="center" width="100%" maxWidth={400}>
           <VStack gap={2} hAlign="center">
             <Icon icon={Radar} size="lg" />
             <Text type="body" weight="bold" size="lg">

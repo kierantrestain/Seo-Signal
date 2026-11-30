@@ -11,7 +11,13 @@ import {
   upsertMembership,
   type DatabaseHandle,
 } from '@signal/db';
-import { evaluateLicense, issuePerpetualLicenseKey } from '@signal/contracts';
+import {
+  evaluateLicense,
+  generateLicenseSigningKeyPair,
+  issuePerpetualLicenseKey,
+  issueSignedPerpetualLicenseKey,
+} from '@signal/contracts';
+import { generateOpportunitiesFromEvidence } from '@signal/intelligence';
 import { buildApiServer } from './app.js';
 
 const MASTER_KEY = crypto.randomBytes(48).toString('base64');
@@ -380,5 +386,113 @@ describe('@signal/api spending, security hardening, real workforce & commercial 
       payload: { url: 'http://169.254.169.254/latest/meta-data/', name: 'Evil', market: 'UK', language: 'en-GB', mode: 'essentials' },
     });
     expect(ssrfOnboard.statusCode).toBe(400);
+  });
+
+  it('verifies Ed25519 offline perpetual licenses, production PGlite guard, internal linking opportunities, connector CRUD, task retry, experiments, and confirmed tenant erasure', async () => {
+    // 1. Offline Ed25519 cryptographic perpetual license verification + tamper detection
+    const { publicKeyPem, privateKeyPem } = generateLicenseSigningKeyPair();
+    const signedKey = issueSignedPerpetualLicenseKey('enterprise', 'SIGNALV1', privateKeyPem);
+    const verified = evaluateLicense(null, signedKey, { publicKeyPem });
+    expect(verified.valid).toBe(true);
+    expect(verified.tier).toBe('enterprise');
+    expect(verified.verificationMode).toBe('ed25519_offline');
+    expect(verified.costSeparationNotice).toContain('BYOK');
+    const tampered = evaluateLicense(null, `${signedKey.slice(0, -4)}XXXX`, { publicKeyPem });
+    expect(tampered.valid).toBe(false);
+    expect(tampered.tier).toBe('starter');
+
+    // Activate valid offline key via API
+    const v1Key = issuePerpetualLicenseKey('agency', 'CORP01');
+    const actRes = await app.inject({
+      method: 'POST',
+      url: '/api/admin/license',
+      headers: owner(),
+      payload: { licenseKey: v1Key },
+    });
+    expect(actRes.statusCode).toBe(200);
+    expect(actRes.json().license.tier).toBe('agency');
+
+    // 2. Production PGlite fail-closed guard
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      await expect(createDatabase({ databaseUrl: '' })).rejects.toThrow(/Ephemeral PGlite storage is forbidden/);
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
+    }
+
+    // 3. Internal linking opportunities & honest unknown revenue (0 instead of fabricated)
+    const opps = generateOpportunitiesFromEvidence({
+      projectId,
+      primaryDomain: 'harbourline.example',
+      audits: [],
+      latestCrawl: {
+        orphanUrls: ['https://harbourline.example/services/drain-relining'],
+        internalLinkOpportunities: [
+          {
+            sourceUrl: 'https://harbourline.example/services',
+            targetUrl: 'https://harbourline.example/services/drain-relining',
+            suggestedAnchorText: 'Drain Relining Services',
+            sharedTopics: ['services', 'drain'],
+            targetInboundCount: 0,
+            evidence: 'Orphan URL (0 inbound links)',
+          },
+        ],
+      },
+      keywords: [{ term: 'drain relining kent', monthlyVolume: null, currentRank: 7, targetUrl: null, aiOverviewPresent: false }],
+      observations: [],
+    });
+    expect(opps.some((o) => o.title.includes('internal link'))).toBe(true);
+    const kwOpp = opps.find((o) => o.title.includes('drain relining kent'));
+    expect(kwOpp?.estimatedMonthlyValueCents).toBe(0);
+
+    // 4. Publish connector create -> PATCH -> DELETE
+    const cCreate = await app.inject({
+      method: 'POST',
+      url: `/api/projects/${projectId}/connectors`,
+      headers: owner(),
+      payload: { kind: 'webhook', name: 'Staging Hook', config: { endpointUrl: 'https://hooks.example.org/signal' } },
+    });
+    expect(cCreate.statusCode).toBe(201);
+    const connId = cCreate.json().connector.id as string;
+    const cPatch = await app.inject({
+      method: 'PATCH',
+      url: `/api/projects/${projectId}/connectors/${connId}`,
+      headers: owner(),
+      payload: { enabled: false },
+    });
+    expect(cPatch.statusCode).toBe(200);
+    expect(cPatch.json().connector.enabled).toBe(false);
+    const cDel = await app.inject({
+      method: 'DELETE',
+      url: `/api/projects/${projectId}/connectors/${connId}`,
+      headers: owner(),
+    });
+    expect(cDel.statusCode).toBe(200);
+
+    // 5. Experiment creation route
+    const expRes = await app.inject({
+      method: 'POST',
+      url: `/api/projects/${projectId}/experiments`,
+      headers: owner(),
+      payload: {
+        strategyKey: 'answer_first_pricing_table',
+        hypothesis: 'Adding verified pricing table raises Perplexity citation share',
+        targetEngine: 'perplexity',
+        treatmentQueries: ['cctv drain survey price kent'],
+        controlQueries: ['drain unblocking near me'],
+      },
+    });
+    expect(expRes.statusCode).toBe(201);
+    expect(expRes.json().experiment.status).toBe('running');
+
+    // 6. Tenant erasure requires explicit confirmTenantId
+    const badErase = await app.inject({
+      method: 'DELETE',
+      url: '/api/admin/tenant',
+      headers: owner(),
+      payload: { confirmTenantId: 'wrong-tenant' },
+    });
+    expect(badErase.statusCode).toBe(400);
   });
 });

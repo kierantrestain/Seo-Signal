@@ -82,20 +82,32 @@ export async function publishViaConnector(params: {
 
   const fetchFn = params.fetchImpl ?? fetch;
   const now = new Date().toISOString();
+  const safeSegment = (val: string, label: string): string => {
+    const trimmed = val.trim();
+    if (!/^[A-Za-z0-9._-]+$/.test(trimmed)) throw new Error(`Invalid ${label}: contains disallowed path characters`);
+    return trimmed;
+  };
+  const safeBranch = (val: string): string => {
+    const trimmed = val.trim();
+    if (!/^[A-Za-z0-9._/-]+$/.test(trimmed) || trimmed.includes('..')) {
+      throw new Error('Invalid GitHub baseBranch');
+    }
+    return trimmed;
+  };
 
   if (params.connector.kind === 'wordpress') {
     if (!params.connector.siteUrl) throw new Error('WordPress connector requires siteUrl');
     const base = assertSafeOutboundUrl(params.connector.siteUrl).replace(/\/$/, '');
-    const postType = params.connector.postType ?? 'posts';
-    const endpoint = params.connector.postId
-      ? `${base}/wp-json/wp/v2/${postType}/${params.connector.postId}`
-      : `${base}/wp-json/wp/v2/${postType}`;
+    const postType = safeSegment(params.connector.postType ?? 'posts', 'WordPress postType');
+    const postId = params.connector.postId !== undefined ? safeSegment(String(params.connector.postId), 'WordPress postId') : undefined;
+    const endpoint = postId ? `${base}/wp-json/wp/v2/${postType}/${postId}` : `${base}/wp-json/wp/v2/${postType}`;
     const auth = params.credential.includes(':')
       ? `Basic ${Buffer.from(params.credential, 'utf8').toString('base64')}`
       : `Bearer ${params.credential}`;
 
     const resp = await fetchFn(endpoint, {
       method: 'POST',
+      redirect: 'error',
       signal: AbortSignal.timeout(25_000),
       headers: { Authorization: auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -106,7 +118,7 @@ export async function publishViaConnector(params: {
     });
     if (!resp.ok) throw new Error(`WordPress publish failed: HTTP ${resp.status}`);
     const created = (await resp.json()) as { id?: number; link?: string; status?: string };
-    const extId = String(created.id ?? '');
+    const extId = created.id !== undefined ? safeSegment(String(created.id), 'WordPress created id') : '';
     const extUrl = created.link ?? `${base}/?p=${extId}`;
 
     // External GET verification
@@ -114,6 +126,7 @@ export async function publishViaConnector(params: {
     if (extId) {
       const verifyResp = await fetchFn(`${base}/wp-json/wp/v2/${postType}/${extId}`, {
         method: 'GET',
+        redirect: 'error',
         signal: AbortSignal.timeout(15_000),
         headers: { Authorization: auth },
       });
@@ -132,10 +145,13 @@ export async function publishViaConnector(params: {
   }
 
   if (params.connector.kind === 'github_pr') {
-    const { owner, repo, baseBranch = 'main', filePath } = params.connector;
-    if (!owner || !repo || !filePath) {
+    const { owner: rawOwner, repo: rawRepo, baseBranch: rawBase = 'main', filePath } = params.connector;
+    if (!rawOwner || !rawRepo || !filePath) {
       throw new Error('GitHub PR connector requires owner, repo, and filePath');
     }
+    const owner = safeSegment(rawOwner, 'GitHub owner');
+    const repo = safeSegment(rawRepo, 'GitHub repo');
+    const baseBranch = safeBranch(rawBase);
     const headers = {
       Authorization: `Bearer ${params.credential.trim()}`,
       Accept: 'application/vnd.github+json',
@@ -144,7 +160,10 @@ export async function publishViaConnector(params: {
     };
 
     // 1. Get base ref SHA
-    const refResp = await fetchFn(`https://api.github.com/repos/${owner}/${repo}/git/ref/heads/${baseBranch}`, { headers });
+    const refResp = await fetchFn(`https://api.github.com/repos/${owner}/${repo}/git/ref/heads/${baseBranch}`, {
+      headers,
+      redirect: 'error',
+    });
     if (!refResp.ok) throw new Error(`GitHub base branch lookup failed: HTTP ${refResp.status}`);
     const refJson = (await refResp.json()) as { object?: { sha?: string } };
     const baseSha = refJson.object?.sha;
@@ -154,6 +173,7 @@ export async function publishViaConnector(params: {
     const branchName = `signal/content-v${params.documentVersion}-${Date.now().toString(36)}`;
     const createBranch = await fetchFn(`https://api.github.com/repos/${owner}/${repo}/git/refs`, {
       method: 'POST',
+      redirect: 'error',
       headers,
       body: JSON.stringify({ ref: `refs/heads/${branchName}`, sha: baseSha }),
     });
@@ -163,7 +183,7 @@ export async function publishViaConnector(params: {
     let existingSha: string | undefined;
     const existingFile = await fetchFn(
       `https://api.github.com/repos/${owner}/${repo}/contents/${encodeURIComponent(filePath)}?ref=${branchName}`,
-      { headers },
+      { headers, redirect: 'error' },
     );
     if (existingFile.ok) {
       const ef = (await existingFile.json()) as { sha?: string };
@@ -174,6 +194,7 @@ export async function publishViaConnector(params: {
       `https://api.github.com/repos/${owner}/${repo}/contents/${encodeURIComponent(filePath)}`,
       {
         method: 'PUT',
+        redirect: 'error',
         headers,
         body: JSON.stringify({
           message: `content(signal): ${params.title} (v${params.documentVersion})`,
@@ -188,6 +209,7 @@ export async function publishViaConnector(params: {
     // 4. Open Pull Request
     const prResp = await fetchFn(`https://api.github.com/repos/${owner}/${repo}/pulls`, {
       method: 'POST',
+      redirect: 'error',
       headers,
       body: JSON.stringify({
         title: `[SIGNAL] ${params.title} (v${params.documentVersion})`,
@@ -224,6 +246,7 @@ export async function publishViaConnector(params: {
   const sig = crypto.createHmac('sha256', params.credential.trim()).update(`${now}.${payloadStr}`).digest('hex');
   const resp = await fetchFn(safeUrl, {
     method: 'POST',
+    redirect: 'error',
     signal: AbortSignal.timeout(20_000),
     headers: {
       'Content-Type': 'application/json',
@@ -258,16 +281,22 @@ export async function rollbackViaConnector(params: {
   }
   const fetchFn = params.fetchImpl ?? fetch;
   const now = new Date().toISOString();
+  const safeSegment = (val: string, label: string): string => {
+    const trimmed = val.trim();
+    if (!/^[A-Za-z0-9._-]+$/.test(trimmed)) throw new Error(`Invalid ${label}: contains disallowed path characters`);
+    return trimmed;
+  };
 
   if (params.connectorKind === 'wordpress') {
     const base = assertSafeOutboundUrl(String(params.rollbackMetadata.siteUrl ?? '')).replace(/\/$/, '');
-    const postType = String(params.rollbackMetadata.postType ?? 'posts');
-    const postId = String(params.rollbackMetadata.postId ?? '');
+    const postType = safeSegment(String(params.rollbackMetadata.postType ?? 'posts'), 'WordPress postType');
+    const postId = safeSegment(String(params.rollbackMetadata.postId ?? ''), 'WordPress postId');
     const auth = params.credential.includes(':')
       ? `Basic ${Buffer.from(params.credential, 'utf8').toString('base64')}`
       : `Bearer ${params.credential}`;
     const resp = await fetchFn(`${base}/wp-json/wp/v2/${postType}/${postId}`, {
       method: 'POST',
+      redirect: 'error',
       headers: { Authorization: auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: params.previousMarkdown, status: 'draft' }),
     });
@@ -282,11 +311,12 @@ export async function rollbackViaConnector(params: {
   }
 
   if (params.connectorKind === 'github_pr') {
-    const owner = String(params.rollbackMetadata.owner ?? '');
-    const repo = String(params.rollbackMetadata.repo ?? '');
-    const pullNumber = String(params.rollbackMetadata.pullNumber ?? '');
+    const owner = safeSegment(String(params.rollbackMetadata.owner ?? ''), 'GitHub owner');
+    const repo = safeSegment(String(params.rollbackMetadata.repo ?? ''), 'GitHub repo');
+    const pullNumber = safeSegment(String(params.rollbackMetadata.pullNumber ?? ''), 'GitHub pullNumber');
     const resp = await fetchFn(`https://api.github.com/repos/${owner}/${repo}/pulls/${pullNumber}`, {
       method: 'PATCH',
+      redirect: 'error',
       headers: {
         Authorization: `Bearer ${params.credential.trim()}`,
         Accept: 'application/vnd.github+json',
@@ -315,6 +345,7 @@ export async function rollbackViaConnector(params: {
   const sig = crypto.createHmac('sha256', params.credential.trim()).update(`${now}.${body}`).digest('hex');
   const resp = await fetchFn(endpointUrl, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       'Content-Type': 'application/json',
       'x-signal-timestamp': now,
