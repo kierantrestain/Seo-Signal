@@ -59,7 +59,7 @@ jobs:
           SIGNAL_TEST_PG_ADMIN_URL: postgres://signal:signal-ci-password@127.0.0.1:5544/postgres
           SIGNAL_TEST_PG_MIGRATION_URL: postgres://signal:signal-ci-password@127.0.0.1:5544/signal_mig_test
         run: |
-          node -e "import('pg').then(async ({default:pg})=>{const c=new pg.Client({connectionString:process.env.SIGNAL_TEST_PG_ADMIN_URL});await c.connect();await c.query('CREATE DATABASE signal_mig_test');await c.end();})"
+          docker exec "${{ job.services.postgres.id }}" psql -U signal -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE signal_mig_test;"
           pnpm test:pg
 
       - name: Python research worker tests
